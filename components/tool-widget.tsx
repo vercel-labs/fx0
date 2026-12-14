@@ -12,6 +12,7 @@ import {
   IconChevronCircleDown,
   IconChevronCircleRight,
 } from './geist-icons'
+import ScreenshotPreview from './capture-preview'
 import { fastClick } from '../lib/fast-click'
 import type { TurnActivityState } from './chat-state'
 import type { ChatEntry } from './thread'
@@ -95,7 +96,9 @@ function ToolWidget({
   durationMs,
   previewWaitMs,
   callId,
+  screenshot,
 }: {
+  screenshot?: ReactNode
   name: string
   command?: string
   status: 'running' | 'done' | 'error'
@@ -163,6 +166,7 @@ function ToolWidget({
         </div>
       )}
 
+      {screenshot}
       {open && hasOutput && (
         <div id={outputId} className="border-t border-border bg-background-2/70">
           <div className="flex min-h-8 items-center justify-between px-2.5">
@@ -254,6 +258,7 @@ export function ActivityGroup({
                 durationMs={entry.durationMs}
                 previewWaitMs={entry.previewWaitMs}
                 callId={entry.callId}
+                screenshot={entry.toolCallId && <ScreenshotPreview turnId={entry.turnId} toolCallId={entry.toolCallId} />}
               />
             )
           }

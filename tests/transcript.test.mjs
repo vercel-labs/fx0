@@ -98,5 +98,6 @@ test('a screenshot call reports its own time, not the time it waited for the pre
   const tool = state.entries.find((entry) => entry.type === 'tool')
   assert.equal(tool.durationMs, 693)
   assert.equal(tool.previewWaitMs, 515)
+  assert.equal(tool.toolCallId, 'call_1')
   assert.equal(state.entries.filter((entry) => entry.type === 'tool').length, 1, 'capture events add no rows')
 })

@@ -25,6 +25,7 @@ import { fetchUi } from './auth-ui'
 export interface CaptureRequest {
   cid: string
   sessionId: string
+  onAccepted?: (images: Blob[]) => void
   // When this tab received the request, on this tab's clock: the preview wait counts from it.
   receivedAt: number
   // The revision the tool asked for; the preview on screen answers only if it shows it.
@@ -42,12 +43,7 @@ const captureUrl = (request: CaptureRequest, params: Record<string, string>) =>
 
 /** Tells the waiting call this tab took the request; false when it is no longer open. */
 export async function acknowledgeCapture(request: CaptureRequest): Promise<boolean> {
-  try {
-    const response = await fetchUi(captureUrl(request, { ack: '1' }), { method: 'POST' })
-    return response.ok && (await response.json()).ok === true
-  } catch {
-    return false
-  }
+  return postCapture(captureUrl(request, { ack: '1' }), {})
 }
 
 /** Asks one preview wrapper for its design's photo; null if it sends no reply in time. */
@@ -76,17 +72,19 @@ export interface CaptureSource {
   askedAt: number
 }
 
-async function postCapture(url: string, init: RequestInit): Promise<void> {
+async function postCapture(url: string, init: RequestInit): Promise<boolean> {
   try {
-    await fetchUi(url, { method: 'POST', ...init })
+    const response = await fetchUi(url, { method: 'POST', ...init })
+    return response.ok && (await response.json()).ok === true
   } catch {
-    // The waiting call times out instead.
+    return false
   }
 }
 
 /** Tells the waiting call this tab cannot send a photo, and why. */
-export const reportCaptureFailure = (request: CaptureRequest, reason: CaptureFailure) =>
-  postCapture(captureUrl(request, { failed: reason }), {})
+export async function reportCaptureFailure(request: CaptureRequest, reason: CaptureFailure) {
+  await postCapture(captureUrl(request, { failed: reason }), {})
+}
 
 /**
  * Sends a frame's reply to /api/capture: its photo with this tab's part of the trace, or
@@ -111,9 +109,10 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
     path: source.path, receivedAt: request.receivedAt, sentAt,
     previewWaitMs: source.askedAt - request.receivedAt, roundTripMs: sentAt - source.askedAt, frame,
   }
-  await postCapture(captureUrl(request, { w: size(reply.width), h: size(reply.height), ...(reply.truncated ? { truncated: '1' } : {}) }), {
+  const accepted = await postCapture(captureUrl(request, { w: size(reply.width), h: size(reply.height), ...(reply.truncated ? { truncated: '1' } : {}) }), {
     body: form, headers: { [CAPTURE_TIMING_HEADER]: JSON.stringify(timing) },
   })
+  if (accepted) request.onAccepted?.(reply.blobs)
 }
 
 // The hidden copy loads the preview's own URL, so a revision this tab already loaded comes
