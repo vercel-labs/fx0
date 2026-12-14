@@ -31,7 +31,8 @@ export default function ScreenshotPreview({ turnId, toolCallId }: { turnId?: num
           key={src}
           src={src}
           alt={urls.length === 1 ? 'Design screenshot' : `Design screenshot, part ${index + 1} of ${urls.length}`}
-          className="h-20 max-w-40 rounded-md border border-border object-contain"
+          fitWindow
+          className="h-30 max-w-60 rounded-md border border-border object-contain"
         />
       ))}
     </div>
