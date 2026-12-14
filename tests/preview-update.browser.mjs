@@ -819,7 +819,7 @@ test('in Chrome, the production preview wrapper and React PreviewPane preserve s
       const iframeCount = () => evaluate("document.querySelectorAll('#preview-pane iframe').length")
       const status = () => evaluate("document.querySelector('#preview-pane [role=status]')?.textContent ?? ''")
       const htmlCount = () => paneRequests.filter(r => !r.json).length
-      const askCapture = (cid, revision, sessionId = SESSION) => evaluate(`setCapture({ cid: ${JSON.stringify(cid)}, revision: ${revision}, sessionId: ${JSON.stringify(sessionId)}, receivedAt: Date.now() })`)
+      const askCapture = (cid, revision, sessionId = SESSION) => evaluate(`setCapture({ cid: ${JSON.stringify(cid)}, revision: ${revision}, sessionId: ${JSON.stringify(sessionId)}, receivedAt: Date.now(), onAccepted: images => { window.acceptedSizes = images.map(image => image.size) } })`)
       const captureResult = cid => until(() => evaluate(`captureResults.find(result => result.cid === ${JSON.stringify(cid)})`), `capture result ${cid}`)
       try {
         publish(101)
@@ -872,6 +872,7 @@ test('in Chrome, the production preview wrapper and React PreviewPane preserve s
         assert.equal(photo?.failed, null, 'the applied revision is capturable even while its mount URL and requested revision are older')
         assert.equal(photo?.timing.path, 'preview')
         assert.equal(photo?.images.length, 1)
+        assert.deepEqual(await evaluate('window.acceptedSizes'), photo.images.map(image => image.size))
         assert.ok(photo.images[0].type.startsWith('image/') && photo.images[0].size > 0, 'the real capture handler uploads image bytes')
         preserved(before, await paneState())
         assert.equal((await applied(104)).documentId, initialPaint)

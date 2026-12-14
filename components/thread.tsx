@@ -152,6 +152,7 @@ export interface ChatEntry {
   durationMs?: number
   // Part of a tool call spent waiting for the preview, left out of durationMs.
   previewWaitMs?: number
+  toolCallId?: string
   artifactRevision?: number
   qid?: number
   questions?: { question: string; options: { label: string; description?: string }[] }[]

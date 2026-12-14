@@ -37,6 +37,7 @@ const DebugPanel = dynamic(() => import('./debug-panel'), { ssr: false })
 import DesignExport from './design-export'
 import { Skeleton } from './ui/skeleton'
 import PreviewPane, { type PreviewSource } from './preview-pane'
+import { CapturePreviews, type CapturePreview } from './capture-preview'
 import DesignCapture, { acknowledgeCapture, type CaptureRequest } from './design-capture'
 import { captureWidth } from '../lib/capture-protocol'
 import Sidebar from './sidebar'
@@ -280,6 +281,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [entries, setEntries] = useState<ChatEntry[]>(initialState.entries)
   const [artifactRevision, setArtifactRevision] = useState(initialState.view.artifactRevision)
   const [designDraft, setDesignDraft] = useState<{ id: string; html: string } | null>(null)
+  const [previews, setPreviews] = useState<CapturePreview[]>([])
   const [captureRequest, setCaptureRequest] = useState<CaptureRequest | null>(null)
   const [viewedRevision, setViewedRevision] = useState<{ sessionId: string; revision: number; latest: number } | null>(null)
   const [activeTurnId, setActiveTurnId] = useState<number | null>(initialState.activeTurnId)
@@ -448,6 +450,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     const onAuthRequired = (event: Event) => {
       privateAccess.current = false
       authAllowed.current = false
+      setPreviews([])
       setAuthStatus((event as CustomEvent<401 | 403>).detail)
     }
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired)
@@ -464,6 +467,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     eventCache.current.clear()
     prefetches.current.clear()
     clientLog.current = []
+    setPreviews([])
     setEntries([])
     setSessions([])
     setUser(null)
@@ -740,7 +744,13 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         if (item.cid && document.visibilityState === 'visible') {
           // A requested width goes to the hidden copy at that width: the preview shows its own.
           const width = captureWidth(item.captureWidth)
+          const { turnId, toolCallId } = item
           const request: CaptureRequest = {
+            onAccepted(images) {
+              if (!privateAccess.current || !toolCallId || turnId == null) return
+              // Keep at most eight captures (4.7 MiB of encoded images) in this tab.
+              setPreviews((previous) => [...previous.slice(-7), { sessionId: sourceSessionId, turnId, toolCallId, images }])
+            },
             cid: item.cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
             ...(width ? { width, offscreen: true } : {}),
           }
@@ -2072,10 +2082,12 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 where it does after the switch and no line rewraps. */}
             <div ref={threadContentRef} className="mx-auto mb-auto w-full max-w-2xl px-4 py-4 sm:px-5">
               {region((view) => (
-                <Transcript sessionId={view.sessionId} entries={view.snapshot.transcript.entries}
-                  activeTurnId={view.snapshot.transcript.activeTurnId} startedTurns={view.snapshot.transcript.startedTurns}
-                  drafting={designDraft != null}
-                  onOpenRevision={canAccessSession ? openRevision : undefined} onSend={sendFromTranscript} />
+                <CapturePreviews value={previews.filter((preview) => preview.sessionId === view.sessionId)}>
+                  <Transcript sessionId={view.sessionId} entries={view.snapshot.transcript.entries}
+                    activeTurnId={view.snapshot.transcript.activeTurnId} startedTurns={view.snapshot.transcript.startedTurns}
+                    drafting={designDraft != null}
+                    onOpenRevision={canAccessSession ? openRevision : undefined} onSend={sendFromTranscript} />
+                </CapturePreviews>
               ))}
 
               {activityText && <ActivityLine label={activityText} startedAt={activityStartedAt} />}

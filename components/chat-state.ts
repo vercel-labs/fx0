@@ -267,6 +267,7 @@ export function applyStreamItem(entries: ChatEntry[], item: StreamItem): ChatEnt
         ...entry,
         toolStatus: item.isError ? 'error' : 'done',
         content: item.content,
+        ...(item.name === 'screenshot_design' && !item.isError && item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         previewWaitMs: item.previewWaitMs,
         durationMs: entry.startedAt != null && item.at != null
           ? Math.max(0, item.at - entry.startedAt - (item.previewWaitMs ?? 0))
