@@ -30,22 +30,25 @@ export const GET = withSessionRoute(async (request, { id: sessionId, user }) => 
     return null
   })
   const loaded = new Map<string, string>()
-  await Promise.all([...handles].map(async (handle) => {
-    const asset = await readDesignAsset(sessionId, handle).catch(() => null)
-    if (asset) loaded.set(handle, `data:${asset.mimeType};base64,${asset.bytes.toString('base64')}`)
-  }))
+  // Use the same bounded font preparation as the preview, including past revisions.
+  // Always remove the external links, even when downloads are disabled or unavailable.
+  // Embed fonts before inlining images so font scanning does not walk up to 20 MiB of base64.
+  const [withFonts] = await Promise.all([
+    embedGoogleFonts(html, remoteImagesEnabled() ? cachedGoogleFontCss : async () => ''),
+    ...[...handles].map(async (handle) => {
+      const asset = await readDesignAsset(sessionId, handle).catch(() => null)
+      if (asset) loaded.set(handle, `data:${asset.mimeType};base64,${asset.bytes.toString('base64')}`)
+    }),
+  ])
   let total = 0
-  let exported = handles.size ? rewriteRemoteImages(html, (reference) => {
+  const exported = handles.size ? rewriteRemoteImages(withFonts, (reference) => {
     const asset = assetReference(reference)
     if (!asset) return null
     const data = loaded.get(asset.slice('fx0-asset:'.length))
     if (!data || total + data.length > MAX_EXPORT_IMAGE_CHARS) return BLANK_IMAGE
     total += data.length
     return data
-  }) : html
-  // Use the same bounded font preparation as the preview, including past revisions.
-  // Always remove the external links, even when downloads are disabled or unavailable.
-  exported = await embedGoogleFonts(exported, remoteImagesEnabled() ? cachedGoogleFontCss : async () => '')
+  }) : withFonts
   // Streamed: embedded images and fonts can take it past the buffered response limit.
   const body = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(exported)); controller.close() } })
   return new Response(body, {

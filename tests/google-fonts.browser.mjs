@@ -133,7 +133,7 @@ const shot=async name=>{
     assert.equal(out.error, undefined, out.error)
     assert.equal(out.done, true)
     assert.equal(out.update.status, 'applied', JSON.stringify(out.update))
-    assert.equal(out.conditionalUpdateReady, false, 'an inserted font style safely uses reloads instead of hot updates')
+    assert.equal(out.conditionalUpdateReady, true, 'dedicated font style keeps hot updates ready even when authored styles are conditional')
     assert.deepEqual(out.violations, [])
     for (const [name, metrics] of Object.entries(out.metrics)) {
       assert.equal(metrics.viewport, 800, `${name}: compare at the same CSS viewport`)
