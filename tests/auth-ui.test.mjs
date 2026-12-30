@@ -407,3 +407,18 @@ test('event stream reports missing response bodies', async () => {
   const ui = await loadUi()
   await assert.rejects(ui.readEventStream(new Response(null), () => {}), /unavailable/)
 })
+
+test('a bot-blocked 403 does not trip the permanent auth gate', async (t) => {
+  const ui = await loadUi()
+  const { events } = browser(t)
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('{"error":"Unable to verify"}', {
+    status: 403,
+    headers: { 'x-fx0-bot-blocked': '1' },
+  }))
+  const first = await ui.fetchUi('/api/prompt', { method: 'POST' })
+  assert.equal(first.status, 403)
+  assert.equal(ui.uiAuthError(), null)
+  assert.deepEqual(events, [])
+  await ui.fetchUi('/api/sessions')
+  assert.equal(fetch.mock.callCount(), 2)
+})

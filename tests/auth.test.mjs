@@ -312,6 +312,39 @@ test('a held lease waits only for a bounded result and never exchanges the stale
   assert.equal(reads, 2)
 })
 
+test('a waiter re-acquires the lease immediately after a transient failure releases it', async () => {
+  const store = refreshCache()
+  let attempts = 0
+  const releaseFirst = Promise.withResolvers()
+  const first = auth.createRefreshCoordinator({
+    fetch: async () => {
+      attempts++
+      await releaseFirst.promise
+      return Response.json({ error: 'temporarily_unavailable' }, { status: 503 })
+    },
+    cache: store.cache,
+  })
+  const second = auth.createRefreshCoordinator({
+    fetch: async () => {
+      attempts++
+      return Response.json(tokenResponse({ access_token: 'recovered-token' }))
+    },
+    cache: store.cache,
+  })
+  const p1 = first('takeover-refresh')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const started = Date.now()
+  const p2 = second('takeover-refresh')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  releaseFirst.resolve()
+  assert.deepEqual(await p1, { status: 'transient' })
+  const secondResult = await p2
+  assert.equal(secondResult.status, 'ok')
+  assert.equal(secondResult.tokens.access_token, 'recovered-token')
+  assert.equal(attempts, 2)
+  assert.ok(Date.now() - started < 2000, 'waiter did not stall for the full 11s lease wait')
+})
+
 test('a cache publication outage does not discard the newly rotated token', async () => {
   const store = refreshCache()
   store.cache.publish = async () => { throw new Error('Redis publication failed') }

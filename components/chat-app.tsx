@@ -1451,8 +1451,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
           setSignInOpen(true)
           return
         }
-        // A refused size or image limit is the user's to act on: show its own words.
-        if ((response.status === 413 || response.status === 429) && typeof reason === 'string') throw new Error(reason)
+        // A refused size, rate or verification check is the user's to act on: show its own words.
+        if ((response.status === 403 || response.status === 413 || response.status === 429) && typeof reason === 'string') throw new Error(reason)
         throw new Error(`prompt failed: ${response.status}${detail ? ` — ${detail.slice(0, 300)}` : ''}`)
       }
       const remaining = response.headers.get('x-fx0-free-prompts')

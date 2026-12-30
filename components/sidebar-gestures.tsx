@@ -178,14 +178,15 @@ export default function SidebarGestures({
     }
 
     const cleanup = (event?: PointerEvent) => {
+      const completed = event?.type === 'pointerup'
       if (isPending) {
         isPending = false
-        if (pendingInSafeZone) {
+        if (pendingInSafeZone || !completed) {
           isPendingReset = false
           return
         }
-        event?.preventDefault()
-        event?.stopPropagation()
+        event.preventDefault()
+        event.stopPropagation()
         cancelNextClick = true
         if (isPendingReset) {
           isPendingReset = false
@@ -202,7 +203,7 @@ export default function SidebarGestures({
       if (!isHeld) return
       event?.preventDefault()
       event?.stopPropagation()
-      cancelNextClick = true
+      if (completed) cancelNextClick = true
       isHeld = false
       cancelAnimationFrame(nextFrame)
       document.body.style.userSelect = previousUserSelect
@@ -215,14 +216,19 @@ export default function SidebarGestures({
       sidebarRef.current?.style.removeProperty('filter')
     }
 
+    const onBlur = () => cleanup()
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('pointermove', onPointerMove, true)
     window.addEventListener('pointerup', cleanup, true)
+    window.addEventListener('pointercancel', cleanup, true)
+    window.addEventListener('blur', onBlur)
     window.addEventListener('click', onClick, true)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('pointermove', onPointerMove, true)
       window.removeEventListener('pointerup', cleanup, true)
+      window.removeEventListener('pointercancel', cleanup, true)
+      window.removeEventListener('blur', onBlur)
       window.removeEventListener('click', onClick, true)
       cleanup()
     }
@@ -243,7 +249,7 @@ export default function SidebarGestures({
   return (
     <>
       {isDragging && <div aria-hidden="true" className="fixed inset-0 z-[100] cursor-col-resize select-none" />}
-      <div ref={ref} className="group absolute -right-px top-0 z-50 hidden h-full cursor-col-resize md:block">
+      <div ref={ref} className="group absolute -right-px top-0 z-50 hidden h-full cursor-col-resize touch-none md:block">
         <div className="absolute inset-y-0 left-0 -right-4 [html.sidebar-collapsed_&]:hidden" />
         <div
           className={cn(

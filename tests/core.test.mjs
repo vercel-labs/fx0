@@ -61,7 +61,7 @@ test('the libfx wake route stays private, so only Vercel Queues can deliver to i
   const serving = routes.filter((path) => readFileSync(new URL(`../app/${path}`, import.meta.url), 'utf8').includes('wakeHandler('))
   assert.deepEqual(serving, ['api/libfx/route.ts'])
 })
-import { DESIGN_MD_CATALOG, DESIGN_MD_MAX_BYTES, parseDesignMdRequest } from '../lib/design-md.ts'
+import { DESIGN_MD_CATALOG, DESIGN_MD_LIMIT_ERROR, DESIGN_MD_MAX_BYTES, parseDesignMdRequest } from '../lib/design-md.ts'
 
 function toolHost() {
   return {
@@ -890,7 +890,7 @@ test('a design.md request names a catalog file or carries a bounded text upload'
   assert.deepEqual(parseDesignMdRequest({ name: 'a.md', text: 42 }), { error: 'design.md must be a text file.' })
   // The limit counts UTF-8 bytes, not characters.
   assert.deepEqual(parseDesignMdRequest({ name: 'a.md', text: 'é'.repeat(DESIGN_MD_MAX_BYTES / 2 + 1) }), {
-    error: 'design.md must be 100 KB or smaller.',
+    error: DESIGN_MD_LIMIT_ERROR,
   })
 })
 
@@ -917,4 +917,13 @@ test('a page URL opens a chat only when its s names one, by the first paint\'s r
   for (const search of ['?s=', '?s=Chat-A', '?s=..%2Fchat', `?s=${'a'.repeat(41)}`]) {
     assert.deepEqual(urlChat(search), { kind: 'invalid' }, search)
   }
+})
+
+test('design artifact validation stays linear on pathological srcset and unclosed root tags', () => {
+  const evilSrcset = `<!doctype html><html><head></head><body><img src="data:image/png;base64,AA==" srcset="data:image/png${';'.repeat(2000)} x,a"></body></html>`
+  const start = performance.now()
+  assert.equal(validateDesignArtifactHtml(evilSrcset, { remoteImages: false }).ok, false)
+  const unclosed = `<!doctype html><html><head></head><body>${'<html '.repeat(5000)}</body></html>`
+  assert.equal(validateDesignArtifactHtml(unclosed, { remoteImages: false }).ok, false)
+  assert.ok(performance.now() - start < 250)
 })

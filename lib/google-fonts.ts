@@ -16,11 +16,46 @@ export const MAX_EMBEDDED_FONT_BYTES = 512 * 1024
 export const MAX_FONT_FILES = 16
 const FONT_CONCURRENCY = 4
 
-const FACE = /(?:\/\*\s*([^*]*?)\s*\*\/\s*)?@font-face\s*\{([^{}]*)\}/g
 const FONT_FILE = /url\((https:\/\/fonts\.gstatic\.com\/[A-Za-z0-9/._-]+\.woff2)\)\s*format\(['"]woff2['"]\)/
 const DESCRIPTORS = ['font-family', 'font-style', 'font-stretch', 'font-display', 'unicode-range'] as const
 // Values are copied only when they cannot leave their declaration.
 const SAFE_VALUE = /^[A-Za-z0-9 '",.+%?-]+$/
+
+function extractFontFaces(css: string): Array<{ subset: string | undefined; body: string }> {
+  const results: Array<{ subset: string | undefined; body: string }> = []
+  let floor = 0
+  let cursor = 0
+  while (cursor < css.length) {
+    const at = css.indexOf('@font-face', cursor)
+    if (at < 0) break
+    let brace = at + '@font-face'.length
+    while (brace < css.length && /\s/.test(css[brace])) brace++
+    if (css[brace] !== '{') {
+      cursor = at + '@font-face'.length
+      continue
+    }
+    const close = css.indexOf('}', brace + 1)
+    if (close < 0) break
+    const nested = css.indexOf('{', brace + 1)
+    if (nested >= 0 && nested < close) {
+      cursor = nested + 1
+      continue
+    }
+    let subset: string | undefined
+    let before = at - 1
+    while (before >= floor && /\s/.test(css[before])) before--
+    if (before - 1 >= floor && css[before] === '/' && css[before - 1] === '*') {
+      const commentStart = css.lastIndexOf('/*', before - 2)
+      if (commentStart >= floor && css.indexOf('*', commentStart + 2) === before - 1) {
+        subset = css.slice(commentStart + 2, before - 1)
+      }
+    }
+    results.push({ subset, body: css.slice(brace + 1, close) })
+    floor = close + 1
+    cursor = close + 1
+  }
+  return results
+}
 
 interface Face {
   subset: string
@@ -51,7 +86,7 @@ function parseFace(subset: string | undefined, body: string): Face | null {
  * per weight becomes one face with a weight range, so each file is embedded once.
  */
 export async function compileGoogleFontCss(css: string, loadFont: (url: string) => Promise<Buffer>): Promise<string> {
-  const parsed = [...css.matchAll(FACE)].map(([, subset, body]) => parseFace(subset, body)).filter((face) => face != null)
+  const parsed = extractFontFaces(css).map(({ subset, body }) => parseFace(subset, body)).filter((face) => face != null)
   const latin = parsed.some((face) => face.subset === 'latin')
   const faces = new Map<string, Face>()
   for (const face of latin ? parsed.filter((face) => face.subset === 'latin') : parsed) {

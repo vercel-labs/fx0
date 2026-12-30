@@ -15,6 +15,9 @@ import { DesignAssetLimitError, retryDesignAssetCleanup, startDesignAssets, type
 import { PROMPT_TEXT_LIMIT_ERROR, PROMPT_TEXT_MAX_BYTES, promptTextBytes } from '../../../lib/prompt-limits'
 
 export const maxDuration = 800
+// Upper bound covering JSON-escaped text (256 KiB), images (3 MiB), previews (768 KiB),
+// DESIGN.md (55 KiB) and envelope fields before buffering the body into request.json().
+const PROMPT_BODY_MAX_BYTES = 5 * 1024 * 1024
 
 // Catalog files ship with this route (outputFileTracingIncludes in next.config.mjs).
 async function catalogDesignMd(id: string, name: string): Promise<DesignMdInput> {
@@ -24,6 +27,10 @@ async function catalogDesignMd(id: string, name: string): Promise<DesignMdInput>
 
 export const POST = withPromptRoute(async (request, context) => {
   const started = performance.now()
+  const contentLength = Number(request.headers.get('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > PROMPT_BODY_MAX_BYTES) {
+    return Response.json({ error: 'prompt payload is too large.' }, { status: 413 })
+  }
   const { user, session, existing } = context
   let body: {
     text?: unknown
@@ -89,7 +96,9 @@ export const POST = withPromptRoute(async (request, context) => {
       const bucket = trialIpHash(request.headers)
       if (await store.remaining(bucket) > 0) {
         const verification = await checkBotId()
-        if (verification.isBot) return Response.json({ error: 'Unable to verify this request' }, { status: 403 })
+        if (verification.isBot) {
+          return Response.json({ error: 'Unable to verify this request' }, { status: 403, headers: { 'x-fx0-bot-blocked': '1' } })
+        }
         reservation = await store.reserve(bucket, clientIdForTrial(body.clientId))
         if (reservation) funding = { kind: 'trial', userId: user.id, loginId: session.loginId, expiresAt: Date.now() + 24 * 3600_000 }
       }
@@ -100,7 +109,7 @@ export const POST = withPromptRoute(async (request, context) => {
   }
   const author = (user.name || user.email || user.id).slice(0, 24)
   const clientId = typeof body?.clientId === 'string' ? body.clientId.slice(0, 40) : undefined
-  let submitted: { id: number; seq: number; trialChat: boolean }
+  let submitted: { id: number; seq: number; trialChat: boolean; rejected?: boolean }
   let activated: SessionRouteContext
   const checked = performance.now()
   let activatedAt = checked
@@ -133,9 +142,12 @@ export const POST = withPromptRoute(async (request, context) => {
     if (error instanceof DesignAssetLimitError) return Response.json({ error: error.message }, { status: 429 })
     throw error
   }
-  // Once journaled, an admission must keep its slot even if this confirmation
-  // fails. Refunding after the worker starts could sponsor more than five turns.
-  if (reservation) await trialStore().commit(reservation).catch(() => console.error('[fx0] free prompt confirmation failed'))
+  // Release the reservation when admission was rejected before libfx accepted the
+  // turn. Once accepted, keep the slot even if confirmation fails.
+  if (reservation) {
+    if (submitted.rejected) await trialStore().release(reservation).catch(() => console.error('[fx0] free prompt release failed'))
+    else await trialStore().commit(reservation).catch(() => console.error('[fx0] free prompt confirmation failed'))
+  }
   const { id, seq } = submitted
   const { host, id: sessionId, created } = activated
   // Where a prompt's time goes before it is acknowledged, after sign-in.
