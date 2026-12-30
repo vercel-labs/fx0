@@ -72,4 +72,12 @@ test('speculative capture LRU matches exact/±1px/auto widths, expires stale sho
   assert.equal(getLocalSpeculativeCapture('s1', 3, false, 800), null, 'stale shots beyond 10s are rejected')
   assert.deepEqual(invalidateLocalSpeculativeCapture('s1', 2), [960])
   assert.equal(getLocalSpeculativeCapture('s1', 2, false, undefined), null)
+  // At most 4 entries are retained per session in the local LRU.
+  for (let i = 1; i <= 6; i++) {
+    putLocalSpeculativeCapture('s2', 1, false, 500 + i * 10, { images: [{ mimeType: 'image/webp', data: 'AA' }], width: 500 + i * 10, height: 400, capturedAt: now + i })
+  }
+  assert.equal(getLocalSpeculativeCapture('s2', 1, false, 510), null)
+  assert.equal(getLocalSpeculativeCapture('s2', 1, false, 520), null)
+  assert.equal(getLocalSpeculativeCapture('s2', 1, false, 530)?.width, 530)
+  assert.equal(getLocalSpeculativeCapture('s2', 1, false, 560)?.width, 560)
 })

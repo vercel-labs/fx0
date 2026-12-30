@@ -20,6 +20,7 @@ interface CacheEntry {
 }
 
 const MAX_CACHE_BYTES = 32 * 1024 * 1024
+const MAX_SESSION_ENTRIES = 4
 export const SPEC_TTL_SECONDS = 30
 const SPEC_TTL_MS = SPEC_TTL_SECONDS * 1000
 
@@ -69,6 +70,22 @@ export function putLocalSpeculativeCapture(
   removeKey(key)
   const bytes = shotBytes(shot)
   if (bytes > MAX_CACHE_BYTES) return
+  let sessionCount = 0
+  for (const entry of store.map.values()) {
+    if (entry.sessionId === sessionId) sessionCount++
+  }
+  while (sessionCount >= MAX_SESSION_ENTRIES) {
+    let evicted = false
+    for (const [k, entry] of store.map) {
+      if (entry.sessionId === sessionId) {
+        removeKey(k)
+        sessionCount--
+        evicted = true
+        break
+      }
+    }
+    if (!evicted) break
+  }
   while (store.totalBytes + bytes > MAX_CACHE_BYTES && store.map.size > 0) {
     const oldest = store.map.keys().next().value!
     removeKey(oldest)

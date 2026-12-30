@@ -99,8 +99,8 @@ async function handleSpeculativeCapture(
   const revision = Number(params.get('rev'))
   if (!Number.isSafeInteger(revision) || revision <= 0) return Response.json({ error: 'invalid revision' }, { status: 400 })
   if (params.get('invalidate') === '1') {
-    const widths = invalidateLocalSpeculativeCapture(sessionId, revision)
-    after(() => deleteSpeculativeCaptureRedis(sessionId, revision, widths).catch(() => {}))
+    invalidateLocalSpeculativeCapture(sessionId, revision)
+    after(() => deleteSpeculativeCaptureRedis(sessionId).catch(() => {}))
     metrics.storeMs = 0
     return Response.json({ ok: true })
   }
@@ -217,11 +217,16 @@ export async function POST(request: Request): Promise<Response> {
         headers: { 'cache-control': 'private, no-store' },
       })
     }
+  } else if (isSpec) {
+    // Speculative writes/invalidations strictly require a server-issued 'spec' token so a
+    // client cannot invent arbitrary revisions via the session-cookie fallback.
+    response = Response.json({ error: 'invalid capture token' }, {
+      status: 403,
+      headers: { 'cache-control': 'private, no-store' },
+    })
   } else {
     response = await withSessionRoute((req, { id }) =>
-      isSpec
-        ? handleSpeculativeCapture(req, id, params, started, metrics)
-        : handleCapture(req, id, params, arrivedAt, started, metrics),
+      handleCapture(req, id, params, arrivedAt, started, metrics),
     )(request)
   }
   // Emit instance/timing diagnostics only on authenticated 2xx responses so unauthenticated

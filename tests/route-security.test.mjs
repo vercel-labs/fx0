@@ -552,6 +552,13 @@ test('speculative capture upload and invalidation use scoped spec capability tok
   }))
   assert.equal(inv.status, 200)
   assert.equal(getLocalSpeculativeCapture(own, 3, false, 1024), null)
+  // Missing/invalid spec token is rejected with 403 even with an authenticated session (no invented revisions).
+  s.session = { userId: 'user_a', loginId: 'l'.repeat(32), teamId: 'team_a', teamSlug: 'a', isLoggedIn: true, accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }
+  const noToken = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&spec=1&rev=99999`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(noToken.status, 403)
+  assert.equal(getLocalSpeculativeCapture(own, 99999, false, undefined), null)
 })
 
 test('the same owner can steer, enqueue or recover a chat after switching teams, with one owner check', async () => {
