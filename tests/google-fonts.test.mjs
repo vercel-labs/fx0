@@ -5,7 +5,7 @@ import dns from 'node:dns/promises'
 import { Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
 import { googleFontStylesheets, inlineGoogleFonts, MAX_FONT_STYLESHEETS, rewriteRemoteImages, validateDesignArtifactHtml } from '../lib/design-artifact.ts'
-import { compileGoogleFontCss, embedGoogleFonts, loadGoogleFontCss, MAX_EMBEDDED_FONT_BYTES, MAX_FONT_FILES } from '../lib/google-fonts.ts'
+import { compileGoogleFontCss, embedGoogleFonts, loadGoogleFontCss, MAX_EMBEDDED_FONT_BYTES, MAX_FONT_FILES, resolveGoogleFonts } from '../lib/google-fonts.ts'
 import { MAX_EMBEDDED_FONT_CSS_LENGTH } from '../lib/preview-update.ts'
 import { markRemoteImages } from '../lib/remote-image.ts'
 import { fetchGoogleFontFile, fetchGoogleFontsStylesheet } from '../lib/public-fetch.ts'
@@ -53,19 +53,23 @@ test('the stylesheets a design names are found once each, from links and @import
   assert.equal(googleFontStylesheets(many).length, MAX_FONT_STYLESHEETS)
 })
 
-test('embedding takes every reference out without moving an element, and puts the faces first in the first style', () => {
+test('embedding takes every reference out and puts the faces in a dedicated unconditional style in head', () => {
   const html = doc('<p>x</p>', `<link rel="preconnect" href="https://fonts.gstatic.com"><link rel="stylesheet" href="${INTER}"><style>@import url("${MONO}");body{color:red}</style><style>p{}</style>`)
   const out = inlineGoogleFonts(html, '@font-face{font-family:A}')
-  assert.deepEqual(tags(out), tags(html))
   assert.ok(!out.includes('fonts.g'), out)
-  assert.match(out, /<link rel="preconnect" href=""><link rel="stylesheet" href=""><style>@font-face\{font-family:A\}body\{color:red\}<\/style><style>p\{\}<\/style>/)
+  assert.match(out, /<head><style data-fx0-fonts>@font-face\{font-family:A\}<\/style><link rel="preconnect" href=""><link rel="stylesheet" href=""><style>body\{color:red\}<\/style><style>p\{\}<\/style>/)
+  // Keeps <meta charset> ahead of embedded fonts so it stays inside HTML5's 1024-byte prescan window.
+  assert.equal(inlineGoogleFonts(doc('', `<meta charset="utf-8"><link rel="stylesheet" href="${INTER}"><style>p{}</style>`), '@font-face{}'),
+    doc('', '<meta charset="utf-8"><style data-fx0-fonts>@font-face{}</style><link rel="stylesheet" href=""><style>p{}</style>'))
   // Without a style element the faces get their own, at the top of <head>.
   assert.equal(inlineGoogleFonts(doc('', `<title>t</title><link rel="stylesheet" href="${INTER}">`), '@font-face{}'),
-    doc('', '<style>@font-face{}</style><title>t</title><link rel="stylesheet" href="">'))
+    doc('', '<style data-fx0-fonts>@font-face{}</style><title>t</title><link rel="stylesheet" href="">'))
   // Faces that could close the element are never written.
   assert.ok(!inlineGoogleFonts(html, '</style><script>x</script>').includes('<script>'))
-  // A failed stylesheet still loses its reference; a design without one is untouched.
-  assert.ok(!inlineGoogleFonts(html, '').includes('fonts.g'))
+  // A failed stylesheet still loses its reference without inserting an empty style; a design without one is untouched.
+  const empty = inlineGoogleFonts(html, '')
+  assert.ok(!empty.includes('fonts.g') && !empty.includes('data-fx0-fonts'))
+  assert.deepEqual(tags(empty), tags(html))
   const plain = doc('<p>x</p>', '<style>p{}</style>')
   assert.equal(inlineGoogleFonts(plain, '@font-face{}'), plain)
 })
@@ -77,16 +81,16 @@ test('font faces never inherit a conditional, disabled, alternate or non-CSS sty
     const normal = '<style>body{color:black}</style>'
     const html = doc('<p>x</p>', `<link rel="stylesheet" href="${INTER}">${restricted}${normal}`)
     const out = inlineGoogleFonts(html, faces)
+    assert.ok(out.includes(`<head><style data-fx0-fonts>${faces}</style>`), attrs)
     assert.ok(out.includes(restricted), attrs)
-    assert.ok(out.includes(`<style>${faces}body{color:black}</style>`), attrs)
-    assert.deepEqual(tags(out), tags(html), 'reuse an eligible style without changing DOM shape')
+    assert.ok(out.includes(normal), attrs)
 
     const only = inlineGoogleFonts(doc('<p>x</p>', `<link rel="stylesheet" href="${INTER}">${restricted}`), faces)
-    assert.ok(only.includes(`<head><style>${faces}</style>`), 'no eligible style: add an unconditional one')
+    assert.ok(only.includes(`<head><style data-fx0-fonts>${faces}</style>`), 'add an unconditional dedicated style')
     assert.ok(only.includes(restricted), attrs)
   }
   const all = inlineGoogleFonts(doc('', `<link rel="stylesheet" href="${INTER}"><style media="all" type="text/css">p{}</style>`), faces)
-  assert.ok(all.includes(`<style media="all" type="text/css">${faces}p{}</style>`))
+  assert.ok(all.includes(`<head><style data-fx0-fonts>${faces}</style><link rel="stylesheet" href=""><style media="all" type="text/css">p{}</style>`))
 })
 
 test("Google's stylesheet becomes Latin faces fx0 wrote, each file embedded once", async () => {
@@ -113,8 +117,15 @@ test('only gstatic woff2 files and safe descriptor values are copied, within the
 test('a stylesheet that fails is left out and the rest still embed', async () => {
   const html = doc('<p>x</p>', `<link rel="stylesheet" href="${INTER}"><link rel="stylesheet" href="${MONO}"><style>p{}</style>`)
   const out = await embedGoogleFonts(html, async (url) => { if (url === MONO) throw new Error('down'); return '@font-face{font-family:Inter}' })
-  assert.match(out, /<style>@font-face\{font-family:Inter\}p\{\}<\/style>/)
+  assert.match(out, /<head><style data-fx0-fonts>@font-face\{font-family:Inter\}<\/style>.*<style>p\{\}<\/style>/)
   assert.ok(!out.includes('fonts.g'))
+  const partial = await resolveGoogleFonts(html, async (url) => { if (url === MONO) throw new Error('down'); return '@font-face{font-family:Inter}' })
+  assert.equal(partial.complete, false)
+  const overflow = await resolveGoogleFonts(html, async () => 'x'.repeat(MAX_EMBEDDED_FONT_CSS_LENGTH))
+  assert.equal(overflow.complete, false)
+  const ok = await resolveGoogleFonts(html, async (url) => `@font-face{font-family:${url === INTER ? 'Inter' : 'Mono'}}`)
+  assert.equal(ok.complete, true)
+  assert.equal(ok.css, '@font-face{font-family:Inter}@font-face{font-family:Mono}')
 })
 
 // All transport tests are local mocks: no network connection or DNS query is made.

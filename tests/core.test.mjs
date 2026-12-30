@@ -927,3 +927,25 @@ test('design artifact validation stays linear on pathological srcset and unclose
   assert.equal(validateDesignArtifactHtml(unclosed, { remoteImages: false }).ok, false)
   assert.ok(performance.now() - start < 250)
 })
+
+test('designFrameHtml omits dead design and duplicate sourceHtml, escapes only script-breaking tokens, and memoizes capture script', () => {
+  let calls = 0
+  const captureScript = (token) => { calls++; return `<script>window.__t=${JSON.stringify(token)}</script>` }
+  const doc = '<!doctype html><html><head></head><body><div>hi</div><!--c--><script>let x=1;while(x-->0){}</script></body></html>'
+  const preview = { protocol: 1, sessionId: 's', revision: 1, sourceHtml: doc, renderHtml: doc, images: [] }
+  const html = designFrameHtml('UNUSED-LEGACY-ARTIFACT', 'tok', [], preview, { relay: '', script: captureScript })
+  assert.equal(html.includes('const design=null;'), true)
+  assert.equal(html.includes('UNUSED-LEGACY-ARTIFACT'), false)
+  assert.equal(html.includes('"sourceHtml"'), false, 'identical sourceHtml is omitted on the wire')
+  assert.equal(html.includes('if(preview&&preview.sourceHtml===undefined)preview.sourceHtml=preview.renderHtml;'), true)
+  assert.equal(html.includes('<div>hi\\u003c/div>'), true, 'opening < is not inflated while </ is escaped')
+  assert.equal(html.includes('\\u003c!--c--\\u003e'), true)
+  assert.equal(html.split('</script>').length - 1, 1)
+  designFrameHtml('', 'tok-2', [], preview, { relay: '', script: captureScript })
+  assert.equal(calls, 1, 'capture.script is serialized once per function reference')
+  const distinct = designFrameHtml('', 'tok-3', [], { ...preview, renderHtml: doc.replace('hi', 'bye') })
+  assert.equal(distinct.includes('"sourceHtml"'), true, 'distinct sourceHtml is kept')
+  const legacy = designFrameHtml(doc, 'tok-4')
+  assert.equal(legacy.includes('const design="'), true)
+  assert.equal(legacy.includes('const preview=null;'), true)
+})

@@ -91,6 +91,32 @@ export interface DesignFrameCapture {
   script?: (readyToken: string) => string
 }
 
+const BOOTSTRAP_TOKEN = 'fx0-bootstrap-token'
+const RUNTIME_TOKEN = 'fx0-runtime-token'
+
+// Escape only sequences that can leave HTML5's script data state (</, <!--) or
+// close a script-data comment (-->), avoiding inflating every HTML "<" by 5 bytes.
+function scriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/<\/|<!--|-->/g, (match) =>
+    match[0] === '<' ? `\\u003c${match.slice(1)}` : '--\\u003e')
+}
+
+const CHILD_BOOTSTRAP = scriptJson(designArtifactBootstrap(BOOTSTRAP_TOKEN))
+const CHILD_BOOTSTRAP_TARGET = scriptJson(JSON.stringify(BOOTSTRAP_TOKEN))
+const CHILD_CSP = scriptJson(`<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(DESIGN_ARTIFACT_EMBEDDED_CSP)}">`)
+const UPDATER_SOURCE = scriptJson(previewUpdateRuntime.toString())
+const RUNTIME_TARGET = scriptJson(JSON.stringify(RUNTIME_TOKEN))
+const serializedCaptureRuntimes = new WeakMap<(readyToken: string) => string, string>()
+
+function serializedCaptureRuntime(script: (readyToken: string) => string): string {
+  let cached = serializedCaptureRuntimes.get(script)
+  if (cached === undefined) {
+    cached = scriptJson(script(RUNTIME_TOKEN))
+    serializedCaptureRuntimes.set(script, cached)
+  }
+  return cached
+}
+
 // The page artifact-frame serves under designFrameCsp(): it frames the prepared design
 // and relays its heartbeat, paint and link messages to the app. Each image marker in the
 // design becomes its image, loaded from `src` (cached by the browser across revisions),
@@ -102,20 +128,20 @@ export function designFrameHtml(preparedArtifact: string, readyToken: string, im
   // The design reaches its frame as a blob: URL the wrapper makes from this string,
   // not as a data: URL: browsers refuse data: URLs past 2 MiB, which embedded images
   // reach. A blob: document is local like data:, so it inherits this wrapper's CSP and
-  // resolves no relative URLs against fx0. "<" is escaped so the string cannot end the script.
-  const serializedArtifact = JSON.stringify(preparedArtifact).replace(/</g, '\\u003c')
-  const serializedReadyToken = JSON.stringify(readyToken)
-  const serializedImages = JSON.stringify(images).replace(/</g, '\\u003c')
-  const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c')
-  const bootstrapToken = 'fx0-bootstrap-token'
-  const childBootstrap = scriptJson(designArtifactBootstrap(bootstrapToken))
-  const childCsp = scriptJson(`<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(DESIGN_ARTIFACT_EMBEDDED_CSP)}">`)
-  const updater = scriptJson(previewUpdateRuntime.toString())
+  // resolves no relative URLs against fx0. When `preview` is supplied, `design` and
+  // `images` are unused; `sourceHtml` is also omitted on the wire when equal to `renderHtml`.
+  const hasPreview = preview != null
+  const serializedArtifact = hasPreview ? 'null' : scriptJson(preparedArtifact)
+  const serializedReadyToken = scriptJson(readyToken)
+  const serializedImages = hasPreview ? '[]' : scriptJson(images)
+  const wirePreview = !hasPreview
+    ? null
+    : preview.sourceHtml === preview.renderHtml
+      ? { protocol: preview.protocol, sessionId: preview.sessionId, revision: preview.revision, renderHtml: preview.renderHtml, images: preview.images }
+      : preview
   // Built once with a placeholder token, then bound in the browser to each child's token: a
   // child rebuilt by a restore must not keep the token of the document it replaced.
-  const runtimeToken = 'fx0-runtime-token'
-  const runtimeJs = capture?.script ? scriptJson(capture.script(runtimeToken)) : 'null'
-  const runtimeTarget = scriptJson(JSON.stringify(runtimeToken))
+  const runtimeJs = hasPreview && capture?.script ? serializedCaptureRuntime(capture.script) : 'null'
   // The wrapper paints nothing of its own, so a design that has not painted yet
   // shows the app's background. Sharing the app's color scheme keeps it
   // transparent; a design that sets no background still gets the browser's white.
@@ -132,7 +158,8 @@ export function designFrameHtml(preparedArtifact: string, readyToken: string, im
 <script>
 const design=${serializedArtifact};
 const images=${serializedImages};
-const preview=${scriptJson(preview ?? null)};
+const preview=${scriptJson(wirePreview)};
+if(preview&&preview.sourceHtml===undefined)preview.sourceHtml=preview.renderHtml;
 let artifact=null;
 let token=${serializedReadyToken};
 let documentId=token;
@@ -164,16 +191,18 @@ const restore=()=>{
   if(!current)return;
   if(pending)finish(pending,'reload','document-restarted');
   hotReady=hasPainted=false;readySignals=consumedSignals=0;lastHeartbeat=Date.now();
-  let html=current.renderHtml;
+  const html=current.renderHtml;
+  const parts=[html];
   if(preview){
     documentId=token=crypto.randomUUID();
-    const seed={sessionId:preview.sessionId,revision:current.revision,sourceHtml:current.sourceHtml,renderHtml:html,documentId,parentOrigin:location.origin,token};
-    const bootstrap=${childBootstrap}.replace(${scriptJson(JSON.stringify(bootstrapToken))},JSON.stringify(token));
-    const runtime=captureRuntimeJs?captureRuntimeJs.replaceAll(${runtimeTarget},JSON.stringify(token)):'';
-    html='<!doctype html>'+${childCsp}+bootstrap+runtime+'<script>('+${updater}+')('+safe(seed)+')</scr'+'ipt>'+html.slice('<!doctype html>'.length);
+    const seed={sessionId:preview.sessionId,revision:current.revision,...(current.sourceHtml===html?{}:{sourceHtml:current.sourceHtml}),renderHtml:html,documentId,parentOrigin:location.origin,token};
+    const bootstrap=${CHILD_BOOTSTRAP}.replace(${CHILD_BOOTSTRAP_TARGET},JSON.stringify(token));
+    const runtime=captureRuntimeJs?captureRuntimeJs.replaceAll(${RUNTIME_TARGET},JSON.stringify(token)):'';
+    parts.length=0;
+    parts.push('<!doctype html>',${CHILD_CSP},bootstrap,runtime,'<script>(s=>{if(s.sourceHtml===undefined)s.sourceHtml=s.renderHtml;(',${UPDATER_SOURCE},')(s)})(',safe(seed),')</scr','ipt>',html.slice('<!doctype html>'.length));
   }
   const previous=artifact;
-  artifact=URL.createObjectURL(new Blob([html],{type:'text/html;charset=utf-8'}));
+  artifact=URL.createObjectURL(new Blob([...parts],{type:'text/html;charset=utf-8'}));
   frame.src=artifact;
   if(previous)URL.revokeObjectURL(previous);
 };
@@ -642,11 +671,19 @@ const GOOGLE_FONTS_IMPORT = /@import\s+(?:url\(\s*(["']?)([^"'()\s]+)\1\s*\)|(["
 function googleFontReferences(html: string) {
   const urls: string[] = []
   const edits: (SourceRange & { text: string })[] = []
-  let firstStyle: SourceRange | null = null
-  let headEnd = -1
+  let insertAt = -1
+  let inHead = false
   const add = (url: string) => { if (!urls.includes(url) && urls.length < MAX_FONT_STYLESHEETS) urls.push(url) }
   for (const tag of parseOpeningTags(html)) {
-    if (tag.name === 'head' && headEnd < 0) headEnd = tag.range.end
+    if (tag.name === 'head' && insertAt < 0) {
+      insertAt = tag.range.end
+      inHead = true
+    } else if (inHead && (tag.name === 'body' || tag.name === 'template')) {
+      inHead = false
+    } else if (inHead && tag.name === 'meta' && tag.attributes.has('charset')) {
+      // Keep <meta charset> inside HTML5's 1024-byte prescan window for offline exports.
+      insertAt = tag.range.end
+    }
     const link = googleFontsLink(tag)
     const href = tag.valueRanges.get('href')
     if (link != null && href) {
@@ -654,12 +691,6 @@ function googleFontReferences(html: string) {
       edits.push({ ...href, text: '""' })
     }
     if (tag.content) {
-      const media = decodeAttribute(tag.attributes.get('media') ?? '').trim().toLowerCase()
-      const type = decodeAttribute(tag.attributes.get('type') ?? '').trim().toLowerCase()
-      // Font faces must remain available on screen, in captures and in exported files.
-      if ((!media || media === 'all') && (!type || type === 'text/css') && !tag.attributes.has('disabled') && !tag.attributes.has('title')) {
-        firstStyle ??= tag.content
-      }
       const css = html.slice(tag.content.start, tag.content.end)
       for (const match of css.matchAll(GOOGLE_FONTS_IMPORT)) {
         const url = googleFontsStylesheetUrl(match[2] ?? match[4])
@@ -670,7 +701,7 @@ function googleFontReferences(html: string) {
       }
     }
   }
-  return { urls, edits, firstStyle, headEnd }
+  return { urls, edits, insertAt }
 }
 
 export function googleFontStylesheets(html: string): string[] {
@@ -678,15 +709,15 @@ export function googleFontStylesheets(html: string): string[] {
 }
 
 // A prepared copy without its Google Fonts references, with `css` (their embedded faces,
-// from lib/google-fonts.ts) in the first unconditional CSS <style>, or a new one at
-// the top of <head> when none is suitable. A new element may require a full preview
-// reload instead of a hot update; never weaken the authored style's restrictions.
+// from lib/google-fonts.ts) placed in a dedicated unconditional <style data-fx0-fonts>
+// inside <head> (after <meta charset> if present). Keeping fonts out of authored <style>
+// elements avoids re-serializing up to 768 KiB of @font-face CSS on every hot edit and
+// ensures faces never inherit a conditional, disabled, alternate or non-CSS style.
 export function inlineGoogleFonts(html: string, css: string): string {
-  const { urls, edits, firstStyle, headEnd } = googleFontReferences(html)
+  const { urls, edits, insertAt } = googleFontReferences(html)
   // The faces are fx0's own serialization; anything that could close the element is dropped.
-  if (urls.length && css && !css.includes('<')) {
-    if (firstStyle) edits.push({ start: firstStyle.start, end: firstStyle.start, text: css })
-    else if (headEnd >= 0) edits.push({ start: headEnd, end: headEnd, text: `<style>${css}</style>` })
+  if (urls.length && css && !css.includes('<') && insertAt >= 0) {
+    edits.push({ start: insertAt, end: insertAt, text: `<style data-fx0-fonts>${css}</style>` })
   }
   return edits.length ? applyEdits(html, edits) : html
 }
