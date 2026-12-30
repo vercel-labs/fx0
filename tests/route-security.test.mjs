@@ -8,6 +8,7 @@ import presetTypescript from 'next/dist/compiled/babel/preset-typescript.js'
 import presetReact from 'next/dist/compiled/babel/preset-react.js'
 import { AuthError } from '../lib/accounts.ts'
 import { signCaptureToken } from '../lib/capture-token.ts'
+import { clearLocalSpeculativeCaptures, getLocalSpeculativeCapture } from '../lib/speculative-capture.ts'
 
 // External boundaries only: production wrappers, accounts SQL, CSRF policy,
 // route handlers, page and metadata all run unchanged. No network or libfx.
@@ -119,6 +120,8 @@ const mocks = {
     export async function getActiveTurn(id) { record('active-turn', id); return globalThis.securityTest.activeTurn ?? null; }
     export async function acknowledgeCapture(id) { record('capture-ack', id); return true; }
     export async function answerCapture(id, cid, answer) { record('capture-answer', id); globalThis.securityTest.captureAnswer = answer; return true; }
+    export async function writeSpeculativeCaptureRedis() {}
+    export async function deleteSpeculativeCaptureRedis() {}
   `,
   'lib/agent.ts': `
     function effect(name, host) {
@@ -175,7 +178,7 @@ registerHooks({
     if (specifier === 'next/headers') return { url: 'security-test:headers', shortCircuit: true }
     if (specifier === 'next/navigation') return { url: 'security-test:navigation', shortCircuit: true }
     // after() needs a Next request scope; the prompt route's follow-up is recorded instead.
-    if (specifier === 'next/server' && context.parentURL?.endsWith('/app/api/prompt/route.ts')) return { url: 'security-test:next-server', shortCircuit: true }
+    if (specifier === 'next/server' && /\/app\/api\/(prompt|capture)\/route\.ts$/.test(context.parentURL ?? '')) return { url: 'security-test:next-server', shortCircuit: true }
     // connection() needs a Next request scope too; outside one it only has to resolve.
     if (specifier === 'next/server.js' && /\/app\/(page\.tsx|api\/(models|session)\/route\.ts)$/.test(context.parentURL ?? '')) return { url: 'security-test:connection', shortCircuit: true }
     if (specifier.startsWith('.')) {
@@ -513,6 +516,42 @@ test('a valid capture capability token authorizes POST /api/capture without sess
     method: 'POST', headers: { origin: process.env.APP_URL },
   }))
   assert.equal(wrongChat.status, 401)
+})
+
+test('speculative capture upload and invalidation use scoped spec capability tokens', async (t) => {
+  const prevSecret = process.env.SESSION_SECRET
+  process.env.SESSION_SECRET = 'c'.repeat(40)
+  clearLocalSpeculativeCaptures()
+  t.after(() => {
+    clearLocalSpeculativeCaptures()
+    if (prevSecret === undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET = prevSecret
+  })
+  const s = reset()
+  s.session = null
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+  const form = new FormData()
+  form.append('image', new Blob([PNG], { type: 'image/png' }))
+  const encoded = new Response(form)
+  const body = await encoded.arrayBuffer()
+  const cap = signCaptureToken(own, '3', 'spec')
+  assert.ok(cap)
+  const upload = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&spec=1&rev=3&w=1024&h=768&cap=${encodeURIComponent(cap)}`, {
+    method: 'POST', body,
+    headers: { origin: process.env.APP_URL, 'content-type': encoded.headers.get('content-type'), 'content-length': String(body.byteLength) },
+  }))
+  assert.equal(upload.status, 200)
+  assert.deepEqual(await upload.json(), { ok: true, speculative: true })
+  assert.ok(!s.trace.includes('auth') && !s.trace.includes('owner'))
+  const cached = getLocalSpeculativeCapture(own, 3, false, 1024)
+  assert.ok(cached && cached.images[0].data === PNG.toString('base64'))
+  const autoCached = getLocalSpeculativeCapture(own, 3, false, undefined)
+  assert.ok(autoCached && autoCached.width === 1024)
+  // Invalidate on interaction clears the cached shot.
+  const inv = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&spec=1&invalidate=1&rev=3&cap=${encodeURIComponent(cap)}`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(inv.status, 200)
+  assert.equal(getLocalSpeculativeCapture(own, 3, false, 1024), null)
 })
 
 test('the same owner can steer, enqueue or recover a chat after switching teams, with one owner check', async () => {

@@ -220,6 +220,7 @@ addEventListener('message',event=>{
   }
   // Paint and link messages are observations, never authority to fetch or mutate the host.
   if(data.type==='painted'){hasPainted=true;painted();}
+  if(data.type==='interacted'&&preview&&current){parent.postMessage({type:'fx0-artifact-interacted',protocol:1,sessionId:preview.sessionId,revision:current.revision},location.origin);}
   if(data.type==='open'&&typeof data.url==='string'&&navigator.userActivation?.isActive!==false){
     parent.postMessage({type:'fx0-artifact-open',url:data.url},location.origin);
   }
@@ -297,7 +298,7 @@ function designArtifactBootstrap(readyToken?: string): string {
   // (see app/api/artifact-frame): the app shows the address and opens it only on the
   // user's own click there, instead of the design navigating the preview away.
   const heartbeat = readyToken
-    ? `const token=${JSON.stringify(readyToken)};const send=type=>parent.postMessage({type,token},"*");send("heartbeat");setInterval(()=>send("heartbeat"),500);addEventListener("load",()=>{send("ready");requestAnimationFrame(()=>requestAnimationFrame(()=>send("painted")))},{once:true});addEventListener("click",event=>{const link=event.target instanceof Element&&event.target.closest("a[href]");const url=link?link.getAttribute("href")||"":"";if(/^https:/i.test(url)){event.preventDefault();parent.postMessage({type:"open",token,url},"*")}},true);`
+    ? `const token=${JSON.stringify(readyToken)};const send=type=>parent.postMessage({type,token},"*");send("heartbeat");setInterval(()=>send("heartbeat"),500);addEventListener("load",()=>{send("ready");requestAnimationFrame(()=>requestAnimationFrame(()=>send("painted")))},{once:true});let _int=false;const _markInt=()=>{if(_int)return;_int=true;send("interacted");};for(const ev of ["pointerdown","keydown","wheel","input"])addEventListener(ev,_markInt,{capture:true,passive:true,once:true});addEventListener("click",event=>{const link=event.target instanceof Element&&event.target.closest("a[href]");const url=link?link.getAttribute("href")||"":"";if(/^https:/i.test(url)){event.preventDefault();parent.postMessage({type:"open",token,url},"*")}},true);`
     : ''
   // Epoch-gated pause/resume for requestAnimationFrame so screenshot capture can suspend
   // live animation loops (which stall rasterization/encoding) and resume them cleanly.

@@ -5,8 +5,9 @@ import { remoteImagesEnabled } from './design-artifact'
 import { prefetchRemoteImages } from './remote-image-cache'
 import { deleteDesignAssets, type PendingDesignAssets } from './design-assets'
 import { describeImageSizes, type PromptImageSize } from './prompt-images'
-import { CAPTURE_FAILURES, captureTrace } from './capture-protocol'
+import { CAPTURE_FAILURES, captureTrace, captureWidth } from './capture-protocol'
 import { signCaptureToken } from './capture-token'
+import { getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture } from './speculative-capture'
 import { chatSession, durableAgent, runSubagent, type ChatRuntime } from './libfx-agent'
 import { project } from './projector'
 import {
@@ -33,11 +34,13 @@ import {
   projectedCursor,
   publishDesignArtifact,
   QUESTION_WAIT_MS,
+  readArtifactRevision,
   readDesignArtifact,
   readDesignMd,
   readEvents,
   readSession,
   readSessionView,
+  readSpeculativeCaptureRedis,
   recordPreviewWait,
   releaseSessionCleanup,
   renewSessionCleanup,
@@ -106,7 +109,15 @@ export async function getSessionGenerationOptions(host: SessionState) {
 function buildToolHost(host: SessionState, turnId: number): ToolHost {
   // Every revision is published at once; the projector records the turn's last
   // one as its history version when the turn ends.
-  const publishDesign = (html: string) => publishDesignArtifact(host.id, html, turnId)
+  const publishDesign = async (html: string) => {
+    const previous = host.latestArtifactRevision
+    const result = await publishDesignArtifact(host.id, html, turnId)
+    if (result.ok) {
+      if (result.changed && previous && previous !== result.revision) invalidateLocalSpeculativeCapture(host.id, previous)
+      host.latestArtifactRevision = result.revision
+    }
+    return result
+  }
 
   return {
     // callId only keys the read_tool_result store; the turn loop labels the call.
@@ -278,6 +289,10 @@ export async function submitPrompt(
       ? `\n\n[Attached images the design can show: ${assets.handles.map((handle, index) => `Image #${index + 1} = fx0-asset:${handle}`).join(', ')}]`
       : ''
     const message = `[${author}] ${text}${placeable}${describeImageSizes(imageSizes)}`
+    if (!host.lastCaptureWidth && imageSizes?.length === 1 && imageSizes[0].source?.density) {
+      const inferred = captureWidth(imageSizes[0].source.width / imageSizes[0].source.density)
+      if (inferred) host.lastCaptureWidth = inferred
+    }
     const input = images?.length ? [{ type: 'text' as const, text: message }, ...images] : message
     // prompt() runs the turn in this request; steer() always goes through
     // Vercel Queues, which delays the turn's start by seconds. So a message to
@@ -404,6 +419,25 @@ async function captureDesign(
   { toolCallId, full = false, width }: { toolCallId?: string; full?: boolean; width?: number } = {},
 ): Promise<CaptureShot & { revision: number }> {
   const started = performance.now()
+  if (width) host.lastCaptureWidth = width
+  // Check the speculative capture cache before asking the browser tab (0 RTT on local LRU hit).
+  const knownRevision = host.latestArtifactRevision
+  if (knownRevision && knownRevision > 0) {
+    const localHit = getLocalSpeculativeCapture(host.id, knownRevision, full, width)
+    if (localHit) {
+      log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', path: 'speculative-local', totalMs: Math.round(performance.now() - started), revision: knownRevision })
+      return { images: localHit.images, width: localHit.width, height: localHit.height, truncated: localHit.truncated, revision: knownRevision }
+    }
+  }
+  const latestRevision = knownRevision && knownRevision > 0 ? knownRevision : await readArtifactRevision(host.id)
+  if (latestRevision > 0) {
+    host.latestArtifactRevision = latestRevision
+    const redisHit = await readSpeculativeCaptureRedis(host.id, latestRevision, full, width)
+    if (redisHit) {
+      log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', path: 'speculative-redis', totalMs: Math.round(performance.now() - started), revision: latestRevision })
+      return { images: redisHit.images, width: redisHit.width, height: redisHit.height, truncated: redisHit.truncated, revision: latestRevision }
+    }
+  }
   const cid = crypto.randomUUID()
   const captureToken = signCaptureToken(host.id, cid, 'capture')
   const opened = await openAndEmitCapture(host.id, cid, {

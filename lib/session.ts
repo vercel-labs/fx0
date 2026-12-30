@@ -45,6 +45,10 @@ export interface SessionState {
   preferredModel: string | null
   preferredEffort: string | null
   preferredFast: boolean | null
+  // Latest artifact revision published by this process (used to check the speculative capture cache in 0 RTT).
+  latestArtifactRevision?: number
+  // Last requested/reference capture width in CSS px, forwarded as a speculative hint.
+  lastCaptureWidth?: number
   // The chat's DESIGN.md, loaded with its stored hash; part of the agent instructions.
   designMd: { name: string; sha: string; text: string } | null
 }

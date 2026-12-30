@@ -3,6 +3,7 @@ import test from 'node:test'
 import { captureTrace, captureWidth } from '../lib/capture-protocol.ts'
 import { signCaptureToken, verifyCaptureToken } from '../lib/capture-token.ts'
 import { designCaptureScript, designCaptureStub } from '../lib/design-capture.ts'
+import { clearLocalSpeculativeCaptures, getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture, putLocalSpeculativeCapture } from '../lib/speculative-capture.ts'
 
 test('a capture width is rounded into range, and anything but a number asks for none', () => {
   assert.deepEqual([1440, 1440.4, 100, 5000].map(captureWidth), [1440, 1440, 320, 1920])
@@ -55,4 +56,20 @@ test('designCaptureStub omits the ~95 KB capture library bundled into designCapt
   const full = designCaptureScript('tok')
   assert.ok(stub.length < 10_000, `stub was ${stub.length} bytes`)
   assert.ok(full.length - stub.length > 80_000, `expected >80 KB saved, got ${full.length - stub.length}`)
+})
+
+test('speculative capture LRU matches exact/±1px/auto widths, expires stale shots, and invalidates by revision', (t) => {
+  clearLocalSpeculativeCaptures()
+  t.after(clearLocalSpeculativeCaptures)
+  const now = Date.now()
+  putLocalSpeculativeCapture('s1', 2, false, 960, { images: [{ mimeType: 'image/webp', data: 'AA' }], width: 960, height: 600, capturedAt: now })
+  assert.equal(getLocalSpeculativeCapture('s1', 2, false, 960)?.width, 960)
+  assert.equal(getLocalSpeculativeCapture('s1', 2, false, 961)?.width, 960)
+  assert.equal(getLocalSpeculativeCapture('s1', 2, false, 1440), null)
+  assert.equal(getLocalSpeculativeCapture('s1', 2, false, undefined)?.width, 960)
+  assert.equal(getLocalSpeculativeCapture('s1', 2, true, undefined), null)
+  putLocalSpeculativeCapture('s1', 3, false, 800, { images: [{ mimeType: 'image/webp', data: 'BB' }], width: 800, height: 600, capturedAt: now - 20_000 })
+  assert.equal(getLocalSpeculativeCapture('s1', 3, false, 800), null, 'stale shots beyond 10s are rejected')
+  assert.deepEqual(invalidateLocalSpeculativeCapture('s1', 2), [960])
+  assert.equal(getLocalSpeculativeCapture('s1', 2, false, undefined), null)
 })

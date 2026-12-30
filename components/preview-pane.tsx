@@ -64,6 +64,8 @@ export default function PreviewPane({
   onClose,
   capture = null,
   onCaptureDone,
+  onPainted,
+  onInteracted,
 }: {
   source: PreviewSource
   // A past revision opened from the transcript's "View" link, never the latest; null is the latest.
@@ -79,7 +81,15 @@ export default function PreviewPane({
   capture?: CaptureRequest | null
   // Whether this preview answered (a photo or a failure); when not, the hidden copy should.
   onCaptureDone?: (cid: string, answered: boolean) => void
+  // Called when the live (non-historical) preview paints or applies a hot update.
+  onPainted?: (info: { sessionId: string; revision: number; frame: Window; width: number }) => void
+  // Called once after the user interacts with the live preview document.
+  onInteracted?: (sessionId: string, revision: number) => void
 }) {
+  const paintedCb = useRef(onPainted)
+  paintedCb.current = onPainted
+  const interactedCb = useRef(onInteracted)
+  interactedCb.current = onInteracted
   const scope = JSON.stringify([source.sessionId, viewing, accessAllowed])
   const currentScope = useRef(scope)
   currentScope.current = scope
@@ -347,6 +357,12 @@ export default function PreviewPane({
         setLinkRequest((current) => current ?? { scope, url })
         return
       }
+      if (data.type === 'fx0-artifact-interacted') {
+        if (index === front && viewing == null && data.protocol === PREVIEW_PROTOCOL && data.sessionId === sessionId && typeof data.revision === 'number') {
+          interactedCb.current?.(sessionId, data.revision)
+        }
+        return
+      }
       if (data.type === 'fx0-preview-error') {
         // Only the frame being loaded can fail the preview; a shown design keeps its place.
         if (index !== loading || data.protocol !== PREVIEW_PROTOCOL || !isPreviewErrorStatus(data.status)) return
@@ -368,6 +384,10 @@ export default function PreviewPane({
           slot.appliedRevision = Math.max(slot.appliedRevision ?? 0, data.revision)
           error = null
           publish()
+          if (viewing == null) {
+            const el = frames.current[index]
+            if (el?.contentWindow) paintedCb.current?.({ sessionId, revision: slot.appliedRevision, frame: el.contentWindow, width: Math.round(el.getBoundingClientRect().width) })
+          }
           void pump()
         } else if (data.status === 'reload') {
           // Read latest again: a newer publish can have arrived during preparation.
@@ -414,6 +434,10 @@ export default function PreviewPane({
       }
       error = null
       publish()
+      if (viewing == null && !legacy && index === front) {
+        const el = frames.current[index]
+        if (el?.contentWindow) paintedCb.current?.({ sessionId, revision, frame: el.contentWindow, width: Math.round(el.getBoundingClientRect().width) })
+      }
       void pump()
     }
     window.addEventListener('message', onMessage)

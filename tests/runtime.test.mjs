@@ -10,8 +10,9 @@ const journalNames = [
   'awaitCapture', 'clearActiveQuestion', 'closeCapture', 'currentSeq', 'emitLive', 'finishDesignAssetCleanup',
   'finishSessionCleanup', 'finishTurnWork', 'getActiveQuestion', 'getActiveTurn', 'nextQuestionId', 'openAndEmitCapture', 'openCapture',
   'pendingDesignAssetCleanups', 'projectEvents', 'projectedCursor', 'publishDesignArtifact',
-  'queueDesignAssetCleanup', 'readDesignArtifact', 'readDesignAssets', 'readDesignMd', 'readEvents',
-  'readPreviewWaits', 'readSession', 'readSessionView', 'readTurnWork', 'recordDesignAssets', 'recordPreviewWait',
+  'queueDesignAssetCleanup', 'readArtifactRevision', 'readDesignArtifact', 'readDesignAssets', 'readDesignMd', 'readEvents',
+  'readPreviewWaits', 'readSession', 'readSessionView', 'readSpeculativeCaptureRedis', 'readTurnWork', 'recordDesignAssets', 'recordPreviewWait',
+  'writeSpeculativeCaptureRedis', 'deleteSpeculativeCaptureRedis',
   'releaseDesignAssets', 'releaseSessionCleanup', 'renewSessionCleanup', 'reserveDesignAssets',
   'setActiveQuestion', 'submitPrompt', 'takeAnswer', 'updateSession',
 ]

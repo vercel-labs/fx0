@@ -126,6 +126,28 @@ test('a changed edit reminds the agent to screenshot after it, and only a change
   assert.deepEqual(await edit(rejected), rejected)
 })
 
+test('publish_design supports opt-in inline capture without failing the publish on error', async () => {
+  const shot = { images: [{ mimeType: 'image/webp', data: 'QQ==' }], revision: 4, width: 1280, height: 800 }
+  const pub = createTools({
+    ...toolHost(),
+    publishDesign: async () => ({ ok: true, revision: 4, changed: true }),
+    captureDesign: async () => shot,
+  }).find((tool) => tool.name === 'publish_design')
+  const inline = await pub.execute({ html: SAFE_DESIGN, capture: true }, { signal: new AbortController().signal, executionId: 'call_1' })
+  assert.equal(inline.type, 'libfx.tool-result')
+  assert.deepEqual(inline.images, [{ type: 'image', mimeType: 'image/webp', data: 'QQ==' }])
+  assert.match(inline.text, /"revision":4/)
+  const failing = createTools({
+    ...toolHost(),
+    publishDesign: async () => ({ ok: true, revision: 5, changed: true }),
+    captureDesign: async () => { throw new Error('the fx0 tab is hidden') },
+  }).find((tool) => tool.name === 'publish_design')
+  assert.deepEqual(
+    await failing.execute({ html: SAFE_DESIGN, capture: true }, { signal: new AbortController().signal, executionId: 'call_2' }),
+    { ok: true, revision: 5, changed: true, screenshotError: 'the fx0 tab is hidden' },
+  )
+})
+
 test('design mode exposes only design and common host tools', async () => {
   const host = toolHost()
   const tools = createTools(host)
