@@ -141,16 +141,32 @@ export async function loadGoogleFontCss(url: string): Promise<string> {
 }
 
 /**
+ * Resolves a design's Google Fonts into `html` plus the concatenated embedded CSS and
+ * whether every referenced stylesheet resolved cleanly within MAX_EMBEDDED_FONT_CSS_LENGTH.
+ */
+export async function resolveGoogleFonts(
+  html: string,
+  load: (url: string) => Promise<string> = loadGoogleFontCss,
+): Promise<{ html: string; css: string; complete: boolean }> {
+  const urls = googleFontStylesheets(html)
+  if (!urls.length) return { html, css: '', complete: true }
+  let css = ''
+  let complete = true
+  for (const result of await Promise.allSettled(urls.map((url) => load(url)))) {
+    if (result.status === 'fulfilled' && result.value && !result.value.includes('<') && css.length + result.value.length <= MAX_EMBEDDED_FONT_CSS_LENGTH) {
+      css += result.value
+    } else {
+      complete = false
+    }
+  }
+  return { html: inlineGoogleFonts(html, css), css, complete }
+}
+
+/**
  * A prepared design with its Google Fonts embedded. A stylesheet that fails, or would
  * take the faces past MAX_EMBEDDED_FONT_CSS_LENGTH, is left out: the design falls back
  * to the next font in its stack.
  */
 export async function embedGoogleFonts(html: string, load: (url: string) => Promise<string> = loadGoogleFontCss): Promise<string> {
-  const urls = googleFontStylesheets(html)
-  if (!urls.length) return html
-  let css = ''
-  for (const result of await Promise.allSettled(urls.map((url) => load(url)))) {
-    if (result.status === 'fulfilled' && css.length + result.value.length <= MAX_EMBEDDED_FONT_CSS_LENGTH) css += result.value
-  }
-  return inlineGoogleFonts(html, css)
+  return (await resolveGoogleFonts(html, load)).html
 }
