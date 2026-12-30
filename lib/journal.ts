@@ -17,6 +17,7 @@ import { AuthError } from './accounts.ts'
 const PREFIX = process.env.FX0_REDIS_PREFIX?.trim() || 'fx0:v1'
 
 let client: Redis | null = null
+let eventsReadClient: Redis | null = null
 
 function redisConfig(): { url: string; token: string } {
   const url = process.env.KV_REST_API_URL
@@ -28,6 +29,19 @@ function redisConfig(): { url: string; token: string } {
 export function redis(): Redis {
   if (!client) client = new Redis(redisConfig())
   return client
+}
+
+// Bounded read client for streaming tail reads so a stalled Upstash response
+// cannot freeze the event stream indefinitely.
+function eventsReader(): Redis {
+  if (!eventsReadClient) {
+    eventsReadClient = new Redis({
+      ...redisConfig(),
+      retry: { retries: 1 },
+      signal: () => AbortSignal.timeout(5_000),
+    })
+  }
+  return eventsReadClient
 }
 
 // BLPOP over Upstash's REST API, which the client library does not expose: one request
@@ -296,7 +310,7 @@ export async function appendEvent(
 export async function readEvents(sessionId: string, afterSeq = 0): Promise<StreamItem[]> {
   // Event sequence starts at 1 and the transcript list is append-only, so the
   // sequence itself is the zero-based LRANGE offset for the next item.
-  const events = (await redis().lrange<unknown>(key(sessionId, 'events'), Math.max(0, afterSeq), -1)) ?? []
+  const events = (await eventsReader().lrange<unknown>(key(sessionId, 'events'), Math.max(0, afterSeq), -1)) ?? []
   return events
     .map((item) => parseJson<StreamItem>(item))
     .filter((item) => typeof item.seq === 'number' && item.seq > afterSeq)

@@ -170,6 +170,9 @@ export const POST = withPromptRoute(async (request, context) => {
   let doneId = id
   const stream = createSessionEventStream(sessionId, {
     maxIdleMs: 300,
+    maxLifetimeMs: 720_000,
+    initialRunning: !submitted.rejected,
+    signal: request.signal,
     // A current client asks for its missing prefix too, so POST can update the
     // UI immediately without waiting for the background GET to fill a gap.
     // Older clients start from their own user event without another seq read.

@@ -3,13 +3,14 @@ import { EventEmitter } from 'node:events'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 
-// The stream's only boundaries are the Redis journal and the draft store.
-const fake = globalThis.__fx0EventStream = { localEvents: new EventEmitter(), reads: 0, read: null }
+// Keep the journal, draft store, and session logger isolated from real services.
+const fake = globalThis.__fx0EventStream = { localEvents: new EventEmitter(), reads: 0, read: null, readDraft: null, logs: [] }
 const dataUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`
 const fakes = {
   './journal': dataUrl(`export const localEvents = globalThis.__fx0EventStream.localEvents
 export const readEvents = async () => { const fake = globalThis.__fx0EventStream; fake.reads += 1; return fake.read ? fake.read() : [] }`),
-  './draft-store': dataUrl('export const readDraft = async () => null'),
+  './draft-store': dataUrl('export const readDraft = async () => globalThis.__fx0EventStream.readDraft?.() ?? null'),
+  './session': dataUrl('export const log = (session, event, detail) => globalThis.__fx0EventStream.logs.push({ session, event, ...detail })'),
 }
 registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.endsWith('/lib/event-stream.ts') && fakes[specifier]) return { url: fakes[specifier], shortCircuit: true }
@@ -26,13 +27,11 @@ test('a stream with a lifetime ends cleanly on its own and stops reading and lis
   assert.ok(Date.now() - started >= 70)
   assert.equal(fake.localEvents.listenerCount('chat-a'), 0)
   assert.equal(fake.localEvents.listenerCount('chat-a:live'), 0)
-  // Polling backs off from 150ms, so a stream still running would read again here.
   const reads = fake.reads
   await new Promise((resolve) => setTimeout(resolve, 400))
   assert.equal(fake.reads, reads)
 })
 
-// A journal read the test fails by hand, and the rejections nothing handled.
 function pendingRead(t) {
   let fail
   fake.read = () => new Promise((_resolve, reject) => { fail = reject })
@@ -83,4 +82,136 @@ test('a read that fails while the stream is open still ends it with an error lin
   assert.equal(value, `data: ${JSON.stringify({ type: 'error', text: 'event journal unavailable: redis down' })}\n\n`)
   assert.equal((await reader.read()).done, true)
   assert.deepEqual(read.unhandled, [])
+})
+
+test('a local capture logs delivery once without logging its payload', async (t) => {
+  let resolveJournal
+  fake.logs = []
+  fake.read = () => new Promise((resolve) => { resolveJournal = resolve })
+  t.after(() => { fake.read = null })
+  const wallNow = 1_800_000_000_400
+  t.mock.method(Date, 'now', () => wallNow)
+  const session = 'b0d05174-a3bd-4d84-8233-89c1758239e7'
+  const item = {
+    type: 'capture', seq: 1, cid: 'b365859e-5264-4e72-b814-d19163d2f716',
+    instance: 'a123', at: wallNow - 400, text: 'must not be logged',
+  }
+  const reader = createSessionEventStream(session).getReader()
+  t.after(() => reader.cancel())
+  fake.localEvents.emit(session, item)
+  assert.equal((await reader.read()).value, `id: 1\ndata: ${JSON.stringify(item)}\n\n`)
+  fake.localEvents.emit(session, item)
+  resolveJournal([item])
+  await new Promise(setImmediate)
+  assert.deepEqual(fake.logs, [{
+    session, event: 'capture:delivery', source: 'local', seq: 1,
+    cid: item.cid, writerInstance: item.instance, eventAgeWallEstimateMs: 400,
+  }])
+})
+
+test('a stalled draft read never blocks the current or subsequent journal polls', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  let journalReads = 0
+  let draftReads = 0
+  let resolveDraft
+  fake.logs = []
+  fake.read = () => {
+    journalReads += 1
+    if (journalReads === 2) return [{ type: 'capture', seq: 1, cid: 'c1', instance: 'i1', at: 100 }]
+    return []
+  }
+  fake.readDraft = () => {
+    draftReads += 1
+    return draftReads === 1 ? new Promise((resolve) => { resolveDraft = resolve }) : null
+  }
+  t.after(() => { fake.read = null; fake.readDraft = null })
+  const reader = createSessionEventStream('chat-no-hol', { initialRunning: true }).getReader()
+  t.after(() => reader.cancel())
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 1)
+  assert.equal(draftReads, 1)
+  // Draft #1 is still unresolved; journal poll #2 MUST still fire at 150ms!
+  t.mock.timers.tick(150)
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 2, 'next journal poll is not blocked by pending readDraft')
+  assert.equal(draftReads, 1, 'draft read stays single-flight')
+  assert.match((await reader.read()).value, /"type":"capture"/)
+  assert.equal(fake.logs[0].draftReadMs, undefined)
+  resolveDraft(null)
+  await new Promise(setImmediate)
+  assert.equal(draftReads, 2, 'queued draft re-read runs once after the stalled draft finishes')
+})
+
+test('journal events precede draft bytes when draft completes first', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  let resolveJournal
+  let resolveDraft
+  fake.read = () => new Promise((resolve) => { resolveJournal = resolve })
+  fake.readDraft = () => new Promise((resolve) => { resolveDraft = resolve })
+  t.after(() => { fake.read = null; fake.readDraft = null })
+  const reader = createSessionEventStream('chat-order').getReader()
+  t.after(() => reader.cancel())
+  const items = [{ type: 'turn_start', seq: 1, turnId: 1 }, { type: 'text', seq: 2, turnId: 1, delta: 'hi' }]
+  const draft = {
+    cursor: { id: 'd1', count: 1, closed: false, revision: 1, turnId: 1, base: 0 },
+    item: { type: 'design_draft', draftId: 'd1', turnId: 1, delta: '<body>' },
+  }
+  const delivered = []
+  const reads = [reader.read(), reader.read(), reader.read()].map((r) => r.then(({ value }) => delivered.push(value)))
+  resolveDraft(draft)
+  await new Promise(setImmediate)
+  assert.deepEqual(delivered, [])
+  resolveJournal(items)
+  await Promise.all(reads)
+  assert.deepEqual(delivered, [
+    ...items.map((item) => `id: ${item.seq}\ndata: ${JSON.stringify(item)}\n\n`),
+    `id: \ndata: ${JSON.stringify(draft.item)}\n\n`,
+  ])
+})
+
+test('seedRunning keeps active 100/150ms cadence and onLocal shortens an armed idle timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  let journalReads = 0
+  fake.read = () => { journalReads += 1; return [] }
+  t.after(() => { fake.read = null })
+  const reader = createSessionEventStream('chat-seed', { seedRunning: async () => true }).getReader()
+  t.after(() => reader.cancel())
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 1)
+  t.mock.timers.tick(150)
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 2)
+  t.mock.timers.tick(150)
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 3)
+
+  // Now emit an unrelated error turnId: keeps active cadence; done restores idle backoff.
+  fake.localEvents.emit('chat-seed', { type: 'turn_start', seq: 1, turnId: 10 })
+  fake.localEvents.emit('chat-seed', { type: 'error', seq: 2, turnId: 99, text: 'steer rejected' })
+  t.mock.timers.tick(100)
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 4)
+  t.mock.timers.tick(150)
+  await new Promise(setImmediate)
+  assert.equal(journalReads, 5)
+  fake.localEvents.emit('chat-seed', { type: 'done', seq: 3, turnId: 10 })
+  for (const delay of [100, 150, 225, 338]) {
+    t.mock.timers.tick(delay)
+    await new Promise(setImmediate)
+  }
+  const beforeLocal = journalReads
+  // Next idle poll would be 507ms; a local item shortens it to 100ms.
+  fake.localEvents.emit('chat-seed', { type: 'status', seq: 4, text: 'wake' })
+  t.mock.timers.tick(100)
+  await new Promise(setImmediate)
+  assert.equal(journalReads, beforeLocal + 1)
+})
+
+test('aborting the request signal closes the stream and detaches listeners', async () => {
+  const controller = new AbortController()
+  const reader = createSessionEventStream('chat-abort', { signal: controller.signal }).getReader()
+  assert.equal(fake.localEvents.listenerCount('chat-abort'), 1)
+  controller.abort()
+  assert.equal((await reader.read()).done, true)
+  assert.equal(fake.localEvents.listenerCount('chat-abort'), 0)
 })

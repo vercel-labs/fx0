@@ -76,9 +76,17 @@ export function designCaptureScript(readyToken: string): string {
       const t3 = performance.now();
       if (total(blobs) > maxBytes) return reply({ error: "too-large" });
       const covered = parts.reduce((sum, part) => sum + part.height, 0);
+      const rawPhases = FastHtmlToImage.lastCaptureTimings;
+      let phases;
+      if (rawPhases && typeof rawPhases === "object") {
+        phases = {};
+        for (const [k, v] of Object.entries(rawPhases)) {
+          if (typeof v === "number" && Number.isFinite(v) && v >= 0) phases[k] = v;
+        }
+      }
       reply({
         blobs, width: page.width, height: page.height, truncated: full && covered < pageHeight,
-        timing: { fontsMs: t1 - t0, libraryMs: t2 - t1, encodeMs: t3 - t2 },
+        timing: { fontsMs: t1 - t0, libraryMs: t2 - t1, encodeMs: t3 - t2, ...(phases ? { phases } : {}) },
       });
     } catch {
       reply({ error: "capture-failed" });

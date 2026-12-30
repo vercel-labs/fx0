@@ -60,6 +60,7 @@ const mocks = {
     export async function getSessionFromRequest() { return globalThis.securityTest.session ?? {}; }
   `,
   'lib/session.ts': `
+    export const INSTANCE = 'test-instance';
     export const DEFAULT_MODEL = 'test/default';
     export const effectiveModel = host => host.preferredModel ?? 'anthropic/claude-opus-5.5-fast';
     export const effectiveEffort = host => host.preferredEffort ?? 'low';
@@ -114,6 +115,7 @@ const mocks = {
       return { html: s.liveHtml ?? (s.liveRevision === 0 ? null : '<!doctype html><html><head><title>private design</title></head><body>private artifact</body></html>'), revision: s.liveRevision ?? 1 };
     }
     export async function currentSeq(id) { record('seq', id); return 0; }
+    export async function getActiveTurn(id) { record('active-turn', id); return globalThis.securityTest.activeTurn ?? null; }
     export async function acknowledgeCapture(id) { record('capture-ack', id); return true; }
     export async function answerCapture(id, cid, answer) { record('capture-answer', id); globalThis.securityTest.captureAnswer = answer; return true; }
   `,
@@ -429,12 +431,18 @@ test('a tab acknowledges a capture and reports a known failure; an unknown reaso
   }))
   const ack = await post('ack=1')
   assert.equal(ack.status, 200)
+  assert.match(ack.headers.get('server-timing'), /^route;dur=\d+\.\d{2}, authMs;dur=\d+\.\d{2}, storeMs;dur=\d+\.\d{2}$/)
+  assert.equal(ack.headers.get('x-fx0-instance'), 'test-instance')
   assert.deepEqual(await ack.json(), { ok: true })
   assert.ok(s.trace.includes('capture-ack'))
   const failed = await post('failed=too-large')
   assert.deepEqual(await failed.json(), { ok: true })
+  assert.match(failed.headers.get('server-timing'), /storeMs;dur=/)
   assert.deepEqual(s.captureAnswer, { kind: 'failed', reason: 'too-large' })
-  assert.equal((await post('failed=__proto__')).status, 400)
+  const invalid = await post('failed=__proto__')
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.headers.get('server-timing'), null)
+  assert.equal(invalid.headers.get('x-fx0-instance'), null)
   assert.equal((await post('failed=anything')).status, 400)
   const unsized = await post('w=1')
   assert.equal(unsized.status, 411, 'a photo without a length is refused before it is read')
