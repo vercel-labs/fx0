@@ -7,6 +7,7 @@ import babel from 'next/dist/compiled/babel/core.js'
 import presetTypescript from 'next/dist/compiled/babel/preset-typescript.js'
 import presetReact from 'next/dist/compiled/babel/preset-react.js'
 import { AuthError } from '../lib/accounts.ts'
+import { signCaptureToken } from '../lib/capture-token.ts'
 
 // External boundaries only: production wrappers, accounts SQL, CSRF policy,
 // route handlers, page and metadata all run unchanged. No network or libfx.
@@ -485,6 +486,33 @@ test('a capture for an unknown or foreign chat is refused before its body or Red
     assert.deepEqual(s.trace, ['auth', 'owner'])
     assert.deepEqual(s.redisReads, [])
   }
+})
+
+test('a valid capture capability token authorizes POST /api/capture without session auth or Neon owner lookup', async (t) => {
+  const prevSecret = process.env.SESSION_SECRET
+  process.env.SESSION_SECRET = 'c'.repeat(40)
+  t.after(() => { if (prevSecret === undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET = prevSecret })
+  const s = reset()
+  s.session = null
+  const cid = '33333333-3333-3333-3333-333333333333'
+  const cap = signCaptureToken(own, cid, 'capture')
+  assert.ok(cap)
+  const ok = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&cid=${cid}&cap=${encodeURIComponent(cap)}&ack=1`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(ok.status, 200)
+  assert.deepEqual(await ok.json(), { ok: true })
+  assert.ok(!s.trace.includes('auth') && !s.trace.includes('owner'), 'bypassed cookie auth and Neon owner lookup')
+  // Cross-origin request with a valid token is rejected.
+  const evilOrigin = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&cid=${cid}&cap=${encodeURIComponent(cap)}&ack=1`, {
+    method: 'POST', headers: { origin: 'https://evil.example' },
+  }))
+  assert.equal(evilOrigin.status, 403)
+  // Token scoped to own chat cannot upload to foreign chat.
+  const wrongChat = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${foreign}&cid=${cid}&cap=${encodeURIComponent(cap)}&ack=1`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(wrongChat.status, 401)
 })
 
 test('the same owner can steer, enqueue or recover a chat after switching teams, with one owner check', async () => {

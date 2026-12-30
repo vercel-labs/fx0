@@ -39,7 +39,7 @@ import { Skeleton } from './ui/skeleton'
 import PreviewPane, { type PreviewSource } from './preview-pane'
 import { CapturePreviews, type CapturePreview } from './capture-preview'
 import DesignCapture, { acknowledgeCapture, type CaptureRequest } from './design-capture'
-import { captureWidth } from '../lib/capture-protocol'
+import { CAPTURE_ACK_DELAY_MS, captureWidth } from '../lib/capture-protocol'
 import Sidebar from './sidebar'
 import SidebarGestures, { type SidebarGestureControls } from './sidebar-gestures'
 import { Button } from './ui/button'
@@ -282,7 +282,24 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [artifactRevision, setArtifactRevision] = useState(initialState.view.artifactRevision)
   const [designDraft, setDesignDraft] = useState<{ id: string; html: string } | null>(null)
   const [previews, setPreviews] = useState<CapturePreview[]>([])
-  const [captureRequest, setCaptureRequest] = useState<CaptureRequest | null>(null)
+  const [captureQueue, setCaptureQueue] = useState<CaptureRequest[]>([])
+  const captureRequest = captureQueue[0] ?? null
+  const seenCaptureCidsRef = useRef<Set<string>>(new Set())
+  const captureAckTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const clearCaptureAckTimer = useCallback((cid: string) => {
+    const timer = captureAckTimersRef.current.get(cid)
+    if (timer) {
+      clearTimeout(timer)
+      captureAckTimersRef.current.delete(cid)
+    }
+  }, [])
+  useEffect(() => {
+    const timers = captureAckTimersRef.current
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer)
+      timers.clear()
+    }
+  }, [])
   const [viewedRevision, setViewedRevision] = useState<{ sessionId: string; revision: number; latest: number } | null>(null)
   const [activeTurnId, setActiveTurnId] = useState<number | null>(initialState.activeTurnId)
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(initialState.activeTurnStartedAt)
@@ -742,6 +759,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       // longer open (an event replayed after a reconnect) answers false and is dropped.
       if (item.type === 'capture') {
         if (item.cid && document.visibilityState === 'visible') {
+          const seen = seenCaptureCidsRef.current
+          if (seen.has(item.cid)) return
+          seen.add(item.cid)
+          if (seen.size > 64) seen.delete(seen.values().next().value!)
+          const cid = item.cid
           // A requested width goes to the hidden copy at that width: the preview shows its own.
           const width = captureWidth(item.captureWidth)
           const { turnId, toolCallId } = item
@@ -751,13 +773,21 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
               // Keep at most eight captures (4.7 MiB of encoded images) in this tab.
               setPreviews((previous) => [...previous.slice(-7), { sessionId: sourceSessionId, turnId, toolCallId, images }])
             },
-            cid: item.cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
+            onSettled: () => clearCaptureAckTimer(cid),
+            cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
+            ...(item.captureToken ? { token: item.captureToken } : {}),
             ...(width ? { width, offscreen: true } : {}),
           }
-          setCaptureRequest(request)
-          void acknowledgeCapture(request).then((open) => {
-            if (!open) setCaptureRequest((current) => (current?.cid === request.cid ? null : current))
-          })
+          setCaptureQueue((queue) => [...queue, request])
+          // Fast captures finish and upload directly; only send ?ack=1 when still pending
+          // past CAPTURE_ACK_DELAY_MS so normal captures make 1 POST instead of 2.
+          const timer = setTimeout(() => {
+            captureAckTimersRef.current.delete(cid)
+            void acknowledgeCapture(request).then((open) => {
+              if (!open) setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))
+            })
+          }, CAPTURE_ACK_DELAY_MS)
+          captureAckTimersRef.current.set(cid, timer)
         }
         return
       }
@@ -2182,8 +2212,12 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 intro={view.snapshot.transcript.entries.length === 0}
                 onClose={closePreview}
                 capture={captureRequest && !captureRequest.offscreen && captureRequest.sessionId === view.sessionId ? captureRequest : null}
-                onCaptureDone={(cid, answered) => setCaptureRequest((current) =>
-                  current?.cid !== cid ? current : answered ? null : { ...current, offscreen: true })}
+                onCaptureDone={(cid, answered) => {
+                  if (answered) clearCaptureAckTimer(cid)
+                  setCaptureQueue((queue) => answered
+                    ? queue.filter((entry) => entry.cid !== cid)
+                    : queue.map((entry) => (entry.cid === cid ? { ...entry, offscreen: true } : entry)))
+                }}
               />
             ))}
           </>
@@ -2192,7 +2226,10 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
           <DesignCapture
             key={captureRequest.cid}
             request={captureRequest}
-            onDone={(cid) => setCaptureRequest((current) => (current?.cid === cid ? null : current))}
+            onDone={(cid) => {
+              clearCaptureAckTimer(cid)
+              setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))
+            }}
           />
         )}
       </main>

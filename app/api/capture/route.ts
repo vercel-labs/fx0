@@ -1,4 +1,10 @@
+// @ts-expect-error Node strip-types tests require the source extension.
+import { AuthError, validSessionId } from '../../../lib/accounts.ts'
+// @ts-expect-error Node strip-types tests require the source extension.
+import { assertSameOrigin } from '../../../lib/auth-protocol.ts'
 import { CAPTURE_FAILURES, CAPTURE_TIMING_HEADER, MAX_CAPTURE_BYTES, MAX_CAPTURE_TILES, type CaptureFailure, type FrameTiming, type ShotTiming } from '../../../lib/capture-protocol'
+// @ts-expect-error Node strip-types tests require the source extension.
+import { verifyCaptureToken } from '../../../lib/capture-token.ts'
 import { imageDimensions, sniffImageType } from '../../../lib/image-sniff'
 import { acknowledgeCapture, answerCapture } from '../../../lib/journal'
 import { withSessionRoute } from '../../../lib/route-auth'
@@ -50,13 +56,19 @@ function tabTiming(header: string | null): TabTiming | null {
 
 type CaptureRouteTiming = { authMs?: number; readMs?: number; storeMs?: number }
 
-// A tab's reply for screenshot_design (lib/capture-protocol.ts): `?ack=1` as it takes the
-// request, then either `?failed=<reason>` or the photo itself, one image or a full page's
+// A tab's reply for screenshot_design (lib/capture-protocol.ts): optional delayed `?ack=1`,
+// then either `?failed=<reason>` or the photo itself, one image or a full page's
 // tiles, as multipart form data. Every reply counts only for the capture the tool call is
 // waiting on; `ok: false` tells the tab it is no longer open.
-const handle = (arrivedAt: number, arrived: number, metrics: CaptureRouteTiming) => withSessionRoute(async (request, { id: sessionId }) => {
+async function handleCapture(
+  request: Request,
+  sessionId: string,
+  params: URLSearchParams,
+  arrivedAt: number,
+  arrived: number,
+  metrics: CaptureRouteTiming,
+): Promise<Response> {
   const authMs = metrics.authMs = performance.now() - arrived
-  const params = new URL(request.url).searchParams
   const cid = params.get('cid') ?? ''
   if (!CAPTURE_ID.test(cid)) return Response.json({ error: 'invalid capture' }, { status: 400 })
   if (params.get('ack') === '1') {
@@ -107,7 +119,7 @@ const handle = (arrivedAt: number, arrived: number, metrics: CaptureRouteTiming)
     if (!mimeType || !dimensions || dimensions.width < 1 || dimensions.height < 1 || dimensions.width > MAX_SIDE || dimensions.height > MAX_SIDE) {
       return refuse(415, 'capture is not an image', 'refused')
     }
-    images.push({ mimeType, data: Buffer.from(bytes).toString('base64') })
+    images.push({ mimeType, data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') })
   }
   const readMs = metrics.readMs = performance.now() - reading
   // The viewport the tab photographed only labels the photo for the model.
@@ -123,12 +135,31 @@ const handle = (arrivedAt: number, arrived: number, metrics: CaptureRouteTiming)
   // Not accepted: the call stopped waiting (closed by a timeout, a cancel or an earlier answer).
   log(sessionId, accepted ? 'capture:accepted' : 'capture:closed', { images: images.length, bytes, submitMs: Math.round(metrics.storeMs) })
   return Response.json({ ok: accepted })
-})
+}
 
 export async function POST(request: Request): Promise<Response> {
   const started = performance.now()
+  const arrivedAt = Date.now()
   const metrics: CaptureRouteTiming = {}
-  const response = await handle(Date.now(), started, metrics)(request)
+  const params = new URL(request.url).searchParams
+  const cap = params.get('cap')
+  const sessionId = params.get('session') ?? ''
+  const cid = params.get('cid') ?? ''
+  let response: Response
+  if (cap && validSessionId(sessionId) && CAPTURE_ID.test(cid) && verifyCaptureToken(cap, sessionId, cid, 'capture')) {
+    try {
+      assertSameOrigin(request)
+      response = await handleCapture(request, sessionId, params, arrivedAt, started, metrics)
+      response.headers.set('cache-control', 'private, no-store')
+    } catch (error) {
+      response = Response.json({ error: error instanceof AuthError ? error.message : 'Request failed' }, {
+        status: error instanceof AuthError ? error.status : 503,
+        headers: { 'cache-control': 'private, no-store' },
+      })
+    }
+  } else {
+    response = await withSessionRoute((req, { id }) => handleCapture(req, id, params, arrivedAt, started, metrics))(request)
+  }
   // Emit instance/timing diagnostics only on authenticated 2xx responses so unauthenticated
   // or rejected probes cannot use them as a warmth or timing oracle.
   if (metrics.authMs !== undefined && response.status >= 200 && response.status < 300) {

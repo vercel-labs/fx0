@@ -71,6 +71,8 @@ export const MAX_CAPTURE_BYTES = 600 * 1024
 export const MAX_CAPTURE_TILES = 8
 /** How long the tool call waits for a tab to acknowledge the request before failing. */
 export const CAPTURE_ACK_MS = 5_000
+/** Fast captures skip the extra `?ack=1` POST and send it only after this delay. */
+export const CAPTURE_ACK_DELAY_MS = 1_500
 /** The capture library's own limit inside the frame. */
 export const CAPTURE_LIBRARY_MS = 20_000
 /** How long a tab may take to return a photo once it asks the frame. */

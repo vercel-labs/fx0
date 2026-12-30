@@ -405,7 +405,7 @@ test('journal Redis integration uses isolated durable session state', async (t) 
       setTimeout(() => cancel.abort(), 300)
       assert.deepEqual(await journal.awaitCapture(sessionId, 'c4', cancel.signal), { kind: 'cancelled' })
       assert.equal(await journal.acknowledgeCapture(sessionId, 'c4'), false, 'a cancelled wait withdraws its capture')
-      assert.equal(await redis.exists(key(sessionId, 'capture'), replies), 0, 'nothing is left behind')
+      assert.equal(await redis.exists(key(sessionId, 'capture:c4'), key(sessionId, 'capture-replies:c4')), 0, 'nothing is left behind')
     })
 
     await t.test('a screenshot call records its preview wait under its call id, for its tool_end', async () => {
