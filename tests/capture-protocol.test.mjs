@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captureTrace, captureWidth } from '../lib/capture-protocol.ts'
+import { signCaptureToken, verifyCaptureToken } from '../lib/capture-token.ts'
 
 test('a capture width is rounded into range, and anything but a number asks for none', () => {
   assert.deepEqual([1440, 1440.4, 100, 5000].map(captureWidth), [1440, 1440, 320, 1920])
@@ -31,4 +32,19 @@ test("a capture trace without the frame's timing counts the whole round trip as 
   assert.equal(trace.messagingMs, 30)
   assert.equal(trace.fontsMs, null)
   assert.equal(trace.path, 'hidden')
+})
+
+test('capture capability tokens bind kind, session, scope and expiry with HMAC', (t) => {
+  const prev = process.env.SESSION_SECRET
+  process.env.SESSION_SECRET = 's'.repeat(40)
+  t.after(() => { if (prev === undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET = prev })
+  const tok = signCaptureToken('sess-1', 'cid-1', 'capture', 5_000)
+  assert.ok(tok)
+  assert.equal(verifyCaptureToken(tok, 'sess-1', 'cid-1', 'capture'), true)
+  assert.equal(verifyCaptureToken(tok, 'sess-2', 'cid-1', 'capture'), false)
+  assert.equal(verifyCaptureToken(tok, 'sess-1', 'cid-2', 'capture'), false)
+  assert.equal(verifyCaptureToken(tok, 'sess-1', 'cid-1', 'spec'), false)
+  assert.equal(verifyCaptureToken(`${tok}x`, 'sess-1', 'cid-1', 'capture'), false)
+  const expired = signCaptureToken('sess-1', 'cid-1', 'capture', -10)
+  assert.equal(verifyCaptureToken(expired, 'sess-1', 'cid-1', 'capture'), false)
 })

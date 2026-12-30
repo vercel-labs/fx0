@@ -70,8 +70,19 @@ async function blockingPop(listKey: string, seconds: number, signal: AbortSignal
 // stream in the same process (a prompt's own response, where its worker also runs)
 // delivers them without waiting for its next journal poll; polling still covers
 // events written by other instances, and seq keeps delivery exactly-once.
-const g = globalThis as unknown as { __fx0LocalEvents?: EventEmitter }
+type LocalCaptureWaiter = {
+  sessionId: string
+  settled: boolean
+  onAck: () => void
+  resolve: (answer: CaptureAnswer) => void
+}
+
+const g = globalThis as unknown as {
+  __fx0LocalEvents?: EventEmitter
+  __fx0CaptureWaiters?: Map<string, LocalCaptureWaiter>
+}
 export const localEvents = g.__fx0LocalEvents ??= new EventEmitter().setMaxListeners(0)
+const captureWaiters = g.__fx0CaptureWaiters ??= new Map<string, LocalCaptureWaiter>()
 
 // Ephemeral, display-only events (a design being written, for instance) that are
 // never journaled: only streams in this process see them, and a reload does not.
@@ -902,6 +913,10 @@ export type CaptureOutcome =
   | { kind: 'timeout' } // a tab acknowledged it, then sent nothing in time
   | { kind: 'cancelled' }
 
+const captureKey = (sessionId: string, cid: string) => key(sessionId, `capture:${cid}`)
+const captureRepliesKey = (sessionId: string, cid: string) => key(sessionId, `capture-replies:${cid}`)
+const captureWakeChannel = (sessionId: string, cid: string) => key(sessionId, `capture-wake:${cid}`)
+
 const OPEN_CAPTURE = `
 if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
@@ -910,9 +925,51 @@ return 1
 `
 export async function openCapture(sessionId: string, cid: string): Promise<void> {
   const set = await redis().eval<unknown[], number>(OPEN_CAPTURE,
-    [key(sessionId, 'capture'), key(sessionId, 'capture-replies'), key(sessionId, 'deleting')],
+    [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid), key(sessionId, 'deleting')],
     [cid, String(CAPTURE_ACK_MS + CAPTURE_WAIT_MS)])
   if (!set) throw new SessionCleanupError()
+}
+
+// Atomically reads artifactRevision, opens a per-cid capture slot, and appends the
+// capture event to the journal in one Redis round trip.
+const OPEN_AND_EMIT_CAPTURE = INIT_STATE + `
+if redis.call('EXISTS', KEYS[4]) == 1 then return cjson.encode({ status = 'deleting' }) end
+local revision = tonumber(redis.call('HGET', KEYS[3], 'artifactRevision') or '0') or 0
+if revision <= 0 then return cjson.encode({ status = 'empty' }) end
+redis.call('SET', KEYS[5], ARGV[4], 'PX', ARGV[5])
+redis.call('DEL', KEYS[6])
+local item = cjson.decode(ARGV[1])
+local seq = redis.call('INCR', KEYS[1])
+item.seq = seq
+item.artifactRevision = revision
+local encoded = cjson.encode(item)
+redis.call('RPUSH', KEYS[2], encoded)
+init_state(KEYS[3], ARGV[2], ARGV[3])
+return cjson.encode({ status = 'ok', revision = revision, event = item })
+`
+
+export async function openAndEmitCapture(
+  sessionId: string,
+  cid: string,
+  entry: Omit<StreamItem, 'seq' | 'at' | 'artifactRevision'> & { at?: number },
+): Promise<{ revision: number; event: StreamItem } | null> {
+  const now = entry.at ?? Date.now()
+  const raw = await redis().eval<unknown[], unknown>(
+    OPEN_AND_EMIT_CAPTURE,
+    [
+      key(sessionId, 'event-seq'),
+      key(sessionId, 'events'),
+      key(sessionId, 'state'),
+      key(sessionId, 'deleting'),
+      captureKey(sessionId, cid),
+      captureRepliesKey(sessionId, cid),
+    ],
+    [JSON.stringify({ ...entry, at: now }), sessionId, String(now), cid, String(CAPTURE_ACK_MS + CAPTURE_WAIT_MS)],
+  )
+  const result = parseJson<{ status: 'deleting' | 'empty' | 'ok'; revision?: number; event?: StreamItem }>(raw)
+  if (result.status === 'deleting') throw new SessionCleanupError()
+  if (result.status === 'empty' || !result.event) return null
+  return { revision: Number(result.revision ?? 0), event: announce(sessionId, result.event) }
 }
 
 // A reply counts only for the capture still open. An acknowledgement leaves it open for the
@@ -922,11 +979,24 @@ if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 if ARGV[4] == '1' then redis.call('DEL', KEYS[1]) else redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
 redis.call('RPUSH', KEYS[2], ARGV[2])
 redis.call('PEXPIRE', KEYS[2], ARGV[3])
+redis.call('PUBLISH', KEYS[3], '1')
 return 1
 `
 async function replyCapture(sessionId: string, cid: string, reply: { kind: 'ack' } | CaptureAnswer): Promise<boolean> {
+  const local = captureWaiters.get(cid)
+  if (local && local.sessionId === sessionId) {
+    if (local.settled) return false
+    if (reply.kind === 'ack') {
+      local.onAck()
+      return true
+    }
+    local.settled = true
+    local.resolve(reply)
+    void closeCapture(sessionId, cid).catch(() => {})
+    return true
+  }
   return (await redis().eval<unknown[], number>(REPLY_CAPTURE,
-    [key(sessionId, 'capture'), key(sessionId, 'capture-replies')],
+    [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid), captureWakeChannel(sessionId, cid)],
     [cid, JSON.stringify({ cid, ...reply }), String(CAPTURE_ACK_MS + CAPTURE_WAIT_MS), reply.kind === 'ack' ? '0' : '1'])) === 1
 }
 
@@ -936,8 +1006,7 @@ export const acknowledgeCapture = (sessionId: string, cid: string) => replyCaptu
 export const answerCapture = (sessionId: string, cid: string, answer: CaptureAnswer) => replyCapture(sessionId, cid, answer)
 
 // Upstash ends long requests on its own terms; waiting in slices keeps each one short. A
-// slice that fails is retried while the wait has time left, so one bad request does not
-// refuse a photo already on its way.
+// slice that fails is retried with small jittered backoff while the wait has time left.
 const CAPTURE_BLOCK_SECONDS = 10
 const CAPTURE_POP_ATTEMPTS = 3
 
@@ -951,34 +1020,60 @@ function replyFor(value: unknown, cid: string): { kind: 'ack' } | CaptureAnswer 
 
 /**
  * Waits for the open capture: first for a tab to acknowledge it within `ackMs`, then for
- * its photo or failure within CAPTURE_WAIT_MS. However it ends, the capture is withdrawn,
- * so a reply sent afterwards is refused instead of left behind.
+ * its photo or failure within CAPTURE_WAIT_MS. Replies landing on the same Fluid instance
+ * wake directly in memory without writing image bytes through Redis.
  */
 export async function awaitCapture(sessionId: string, cid: string, signal: AbortSignal, ackMs = CAPTURE_ACK_MS): Promise<CaptureOutcome> {
-  const replies = key(sessionId, 'capture-replies')
+  const replies = captureRepliesKey(sessionId, cid)
   let acknowledged = false
   let deadline = Date.now() + ackMs
   let failures = 0
+  let localAnswer: CaptureAnswer | null = null
+  const localAbort = new AbortController()
+  const combined = AbortSignal.any([signal, localAbort.signal])
+  const waiter: LocalCaptureWaiter = {
+    sessionId,
+    settled: false,
+    onAck() {
+      if (!acknowledged) {
+        acknowledged = true
+        deadline = Date.now() + CAPTURE_WAIT_MS
+      }
+    },
+    resolve(answer) {
+      localAnswer = answer
+      localAbort.abort()
+    },
+  }
+  captureWaiters.set(cid, waiter)
   try {
-    for (let left = ackMs; left > 0 && !signal.aborted; left = deadline - Date.now()) {
+    for (let left = ackMs; left > 0 && !combined.aborted; left = deadline - Date.now()) {
       let value: string | null
       try {
-        value = await blockingPop(replies, Math.min(CAPTURE_BLOCK_SECONDS, Math.ceil(left / 1000)), signal)
+        value = await blockingPop(replies, Math.min(CAPTURE_BLOCK_SECONDS, Math.ceil(left / 1000)), combined)
         failures = 0
       } catch (error) {
+        if (localAnswer) return localAnswer
         if (++failures >= CAPTURE_POP_ATTEMPTS) throw error
+        await new Promise((resolve) => setTimeout(resolve, Math.round((100 * failures) + Math.random() * 50)))
         continue
       }
+      if (localAnswer) return localAnswer
       const reply = value == null ? null : replyFor(value, cid)
       if (reply?.kind === 'ack') {
-        if (!acknowledged) deadline = Date.now() + CAPTURE_WAIT_MS
-        acknowledged = true
-      } else if (reply) return reply
+        waiter.onAck()
+      } else if (reply) {
+        waiter.settled = true
+        return reply
+      }
     }
+    if (localAnswer) return localAnswer
   } catch (error) {
+    waiter.settled = true
     await closeCapture(sessionId, cid).catch(() => {})
     throw error
   }
+  waiter.settled = true
   // An answer accepted just before the capture closed is already in the list.
   if (!await closeCapture(sessionId, cid)) {
     for (let late = await redis().lpop<unknown>(replies); late != null; late = await redis().lpop<unknown>(replies)) {
@@ -1014,11 +1109,17 @@ export async function readPreviewWaits(sessionId: string, toolCallIds: string[])
 // Withdraws the capture when its tool call stops waiting; true if it was still open.
 const CLOSE_CAPTURE = `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[1], KEYS[2])
 return 1
 `
 export async function closeCapture(sessionId: string, cid: string): Promise<boolean> {
-  return (await redis().eval<unknown[], number>(CLOSE_CAPTURE, [key(sessionId, 'capture')], [cid])) === 1
+  const existing = captureWaiters.get(cid)
+  if (existing && existing.sessionId === sessionId) existing.settled = true
+  try {
+    return (await redis().eval<unknown[], number>(CLOSE_CAPTURE, [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid)], [cid])) === 1
+  } finally {
+    if (captureWaiters.get(cid)?.sessionId === sessionId) captureWaiters.delete(cid)
+  }
 }
 
 // The first libfx session id stored for a chat wins, so two first prompts racing

@@ -36,10 +36,14 @@ export interface CaptureRequest {
   width?: number
   // The preview on screen could not answer, so the hidden copy does.
   offscreen?: boolean
+  // Short-lived HMAC capability token scoped to (sessionId, cid).
+  token?: string
+  // Fired once the tab begins uploading its photo or failure so any delayed ACK is cancelled.
+  onSettled?: () => void
 }
 
 const captureUrl = (request: CaptureRequest, params: Record<string, string>) =>
-  `/api/capture?${new URLSearchParams({ session: request.sessionId, cid: request.cid, ...params })}`
+  `/api/capture?${new URLSearchParams({ session: request.sessionId, cid: request.cid, ...(request.token ? { cap: request.token } : {}), ...params })}`
 
 /** Tells the waiting call this tab took the request; false when it is no longer open. */
 export async function acknowledgeCapture(request: CaptureRequest): Promise<boolean> {
@@ -83,6 +87,7 @@ async function postCapture(url: string, init: RequestInit): Promise<boolean> {
 
 /** Tells the waiting call this tab cannot send a photo, and why. */
 export async function reportCaptureFailure(request: CaptureRequest, reason: CaptureFailure) {
+  request.onSettled?.()
   await postCapture(captureUrl(request, { failed: reason }), {})
 }
 
@@ -98,6 +103,7 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
   }
   const bytes = reply.blobs.reduce((sum, blob) => sum + blob.size, 0)
   if (reply.blobs.length > MAX_CAPTURE_TILES || bytes > MAX_CAPTURE_BYTES) return reportCaptureFailure(request, 'too-large')
+  request.onSettled?.()
   const size = (n: unknown) => (Number.isFinite(n) ? `${Math.round(n as number)}` : '')
   const form = new FormData()
   for (const blob of reply.blobs) form.append('image', blob)

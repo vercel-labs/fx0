@@ -6,6 +6,7 @@ import { prefetchRemoteImages } from './remote-image-cache'
 import { deleteDesignAssets, type PendingDesignAssets } from './design-assets'
 import { describeImageSizes, type PromptImageSize } from './prompt-images'
 import { CAPTURE_FAILURES, captureTrace } from './capture-protocol'
+import { signCaptureToken } from './capture-token'
 import { chatSession, durableAgent, runSubagent, type ChatRuntime } from './libfx-agent'
 import { project } from './projector'
 import {
@@ -23,13 +24,12 @@ import {
   awaitCapture,
   claimSessionCleanup,
   clearActiveQuestion,
-  closeCapture,
   currentSeq,
   finishSessionCleanup,
   getActiveQuestion,
   getActiveTurn,
   nextQuestionId,
-  openCapture,
+  openAndEmitCapture,
   projectedCursor,
   publishDesignArtifact,
   QUESTION_WAIT_MS,
@@ -78,9 +78,9 @@ const DESIGN_INSTRUCTIONS =
 
 
 const runtime: ChatRuntime = {
-  toolHost: async (chatId, turnId) => {
+  toolHost: async (chatId, turnId, _signal, options) => {
     const host = getSession(chatId)
-    await hydrateSession(host)
+    if (options?.hydrate !== false) await hydrateSession(host)
     return buildToolHost(host, turnId)
   },
   watchDraft: prefetchRemoteImages,
@@ -405,27 +405,20 @@ async function captureDesign(
 ): Promise<CaptureShot & { revision: number }> {
   const started = performance.now()
   const cid = crypto.randomUUID()
-  const [{ artifactRevision: revision }] = await Promise.all([readSessionView(host.id), openCapture(host.id, cid)])
-  if (!revision) {
-    await closeCapture(host.id, cid)
-    throw new Error('no design has been published yet')
-  }
-  const emitting = performance.now()
-  try {
-    await emit(host, {
-      type: 'capture', cid, artifactRevision: revision, turnId, toolCallId,
-      ...(full ? { captureFull: true as const } : {}),
-      ...(width ? { captureWidth: width } : {}),
-    })
-  } catch (error) {
-    await closeCapture(host.id, cid).catch(() => {})
-    throw error
-  }
+  const captureToken = signCaptureToken(host.id, cid, 'capture')
+  const opened = await openAndEmitCapture(host.id, cid, {
+    type: 'capture', cid, turnId, toolCallId, instance: INSTANCE,
+    ...(captureToken ? { captureToken } : {}),
+    ...(full ? { captureFull: true as const } : {}),
+    ...(width ? { captureWidth: width } : {}),
+  })
+  if (!opened) throw new Error('no design has been published yet')
+  const { revision } = opened
   const emitted = performance.now()
   const emittedAt = Date.now()
   const outcome = await awaitCapture(host.id, cid, signal)
   const received = performance.now()
-  const server = { totalMs: received - started, setupMs: emitting - started, emitMs: emitted - emitting, emittedAt, receivedAt: Date.now() }
+  const server = { totalMs: received - started, setupMs: 0, emitMs: emitted - started, emittedAt, receivedAt: Date.now() }
   if (outcome.kind !== 'shot') {
     log(host.id, 'capture:trace', { turn: turnId, outcome: outcome.kind, ...(outcome.kind === 'failed' ? { reason: outcome.reason } : {}), totalMs: Math.round(server.totalMs) })
     throw new Error(outcome.kind === 'failed' ? CAPTURE_FAILURES[outcome.reason] : CAPTURE_ERRORS[outcome.kind])
@@ -433,7 +426,7 @@ async function captureDesign(
   const { shot } = outcome
   log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', ...(shot.timing ? captureTrace(server, shot.timing) : { totalMs: Math.round(server.totalMs) }) })
   const previewWaitMs = shot.timing?.previewWaitMs ?? 0
-  if (previewWaitMs > 0 && toolCallId) await recordPreviewWait(host.id, toolCallId, previewWaitMs)
+  if (previewWaitMs > 0 && toolCallId) void recordPreviewWait(host.id, toolCallId, previewWaitMs).catch(() => {})
   return { ...shot, revision }
 }
 

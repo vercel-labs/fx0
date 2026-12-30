@@ -35,7 +35,7 @@ export const SIGN_IN_AGAIN = 'Sign in again to continue this chat, then resend.'
 // The chat-specific pieces the agent asks for per call. agent.ts provides them;
 // they live there because they read and write the chat's journal state.
 export interface ChatRuntime {
-  toolHost(chatId: string, turnId: number, signal: AbortSignal): Promise<ToolHost>
+  toolHost(chatId: string, turnId: number, signal: AbortSignal, options?: { hydrate?: boolean }): Promise<ToolHost>
   // Also sees each design as the model writes it (agent.ts prefetches its images).
   watchDraft?(observer: DesignDraftObserver | undefined): DesignDraftObserver | undefined
 }
@@ -161,9 +161,9 @@ async function chatOfRequest(sessionId: string | null): Promise<string | null> {
 // is too. Edits, questions and subagents are not, so libfx tells the model a
 // call cut off by a crash may have run instead of running it again.
 const IDEMPOTENT = new Set(['read_design', 'publish_design', 'screenshot_design', 'web_fetch', 'read_tool_result', 'capability_search'])
-// A tool that writes never runs beside another call. A chat has one capture open at a time
-// (lib/journal.ts), so two screenshots in one response must take turns too.
-const WRITES = new Set(['publish_design', 'edit_design', 'screenshot_design'])
+// A tool that writes never runs beside another call. screenshot_design uses per-cid
+// keys in Redis and a FIFO queue in the tab, so it can run beside read tools.
+const WRITES = new Set(['publish_design', 'edit_design'])
 
 function turnContext(ctx: FxToolContext): TurnContext {
   const context = ctx.context as Partial<TurnContext> | undefined
@@ -183,7 +183,7 @@ function chatTools(runtime: ChatRuntime, allowSubagent: boolean): FxAgentHostToo
     writes: WRITES.has(definition.name),
     async execute(input: unknown, ctx: FxToolContext) {
       const { chatId, turnId } = turnContext(ctx)
-      const host = await runtime.toolHost(chatId, turnId, ctx.signal)
+      const host = await runtime.toolHost(chatId, turnId, ctx.signal, { hydrate: definition.name !== 'screenshot_design' })
       const tool = createTools(host, { allowSubagent }).find((candidate) => candidate.name === definition.name)
       if (!tool) throw new Error(`unknown tool ${definition.name}`)
       try { return await tool.execute(input, ctx) } finally {
