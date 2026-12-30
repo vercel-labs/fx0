@@ -15,3 +15,7 @@ const maxDuration = async route => {
 test('the typing warm-up shares the prompt route\'s function configuration', async () => {
   assert.equal(await maxDuration('warm'), await maxDuration('prompt'))
 })
+
+test('the screenshot upload shares the prompt route\'s function configuration', async () => {
+  assert.equal(await maxDuration('capture'), await maxDuration('prompt'))
+})

@@ -1,6 +1,7 @@
 import type { StreamItem } from './events'
 import { localEvents, readEvents } from './journal'
 import { readDraft, type DraftCursor } from './draft-store'
+import { log } from './session'
 
 interface EventStreamOptions {
   afterSeq?: number
@@ -10,62 +11,134 @@ interface EventStreamOptions {
   // Ends the stream cleanly after this long, so its function returns before the
   // platform's duration limit kills it. The client reconnects from its last seq.
   maxLifetimeMs?: number
+  // Seeds the active-turn polling cadence before turn_start is seen (e.g. on /api/prompt).
+  initialRunning?: boolean
+  // Async check run alongside the first poll so a reconnecting /api/events stream
+  // stays at the active cadence mid-turn without adding an RTT before headers.
+  seedRunning?: () => Promise<boolean>
+  signal?: AbortSignal
   closeWhen?: (item: StreamItem) => boolean
   wake?: () => void
+}
+
+interface DeliveryTiming {
+  journalReadMs: number
+  draftReadMs?: number
+  pollScheduledDelayMs: number
 }
 
 export function createSessionEventStream(sessionId: string, options: EventStreamOptions = {}): ReadableStream<string> {
   let cursor = Math.max(0, options.afterSeq ?? 0)
   let stopped = false
   let pollDelayMs = 100
-  let polling = false
-  let pollAgain = false
-  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let pollScheduledDelayMs = 0
+  let pollingEvents = false
+  let pollEventsAgain = false
+  let pollEventsTimer: ReturnType<typeof setTimeout> | null = null
+  let pollingDraft = false
+  let pollDraftAgain = false
+  let draftChecked = false
+  let pendingDraft: Awaited<ReturnType<typeof readDraft>> | null = null
+  let lastDraftReadMs: number | undefined
   let heartbeat: ReturnType<typeof setInterval> | null = null
   let wakeTimer: ReturnType<typeof setInterval> | null = null
   let lifetimeTimer: ReturnType<typeof setTimeout> | null = null
   let onLocal: ((item: StreamItem) => void) | null = null
   let onLive: ((item: StreamItem) => void) | null = null
+  let onAbort: (() => void) | null = null
   let draftCursor: DraftCursor | undefined
-  let running = false
+  let running = options.initialRunning === true
+  let sawTerminal = false
+  let activeTurnId: number | null = null
 
   const stopTimers = () => {
     stopped = true
-    if (pollTimer) clearTimeout(pollTimer)
+    pendingDraft = null
+    if (pollEventsTimer) clearTimeout(pollEventsTimer)
+    pollEventsTimer = null
     if (heartbeat) clearInterval(heartbeat)
     if (wakeTimer) clearInterval(wakeTimer)
     if (lifetimeTimer) clearTimeout(lifetimeTimer)
     if (onLocal) localEvents.off(sessionId, onLocal)
     if (onLive) localEvents.off(`${sessionId}:live`, onLive)
+    if (onAbort && options.signal) options.signal.removeEventListener('abort', onAbort)
   }
 
   return new ReadableStream<string>({
     start(controller) {
+      if (options.signal?.aborted) {
+        stopTimers()
+        try { controller.close() } catch { /* already closed */ }
+        return
+      }
       // Every write goes through here, so nothing is written once the stream has
       // stopped: a closed or cancelled controller throws on enqueue.
       const send = (chunk: string) => {
-        if (!stopped) controller.enqueue(chunk)
+        if (stopped) return
+        try {
+          controller.enqueue(chunk)
+        } catch {
+          stopTimers()
+        }
       }
       const close = () => {
         if (stopped) return
         stopTimers()
-        controller.close()
+        try { controller.close() } catch { /* already closed */ }
+      }
+      const shortenPoll = () => {
+        pollDelayMs = 100
+        if (!stopped && !pollingEvents && pollEventsTimer && pollScheduledDelayMs > 100) {
+          clearTimeout(pollEventsTimer)
+          pollScheduledDelayMs = 100
+          pollEventsTimer = setTimeout(pollEventsSoon, 100, 100)
+        }
       }
       // Delivery is in seq order and exactly once: the cursor only advances, and any
       // item at or below it, from either source, has already been sent.
-      const deliver = (item: StreamItem): boolean => {
+      const deliver = (item: StreamItem, source: 'local' | 'poll', timing?: DeliveryTiming): boolean => {
         if (typeof item.seq === 'number') {
           if (item.seq <= cursor) return false
           cursor = item.seq
         }
-        if (item.type === 'turn_start') running = true
-        if (item.type === 'done' || item.type === 'error') running = false
+        if (item.type === 'turn_start') {
+          running = true
+          sawTerminal = false
+          if (typeof item.turnId === 'number') activeTurnId = item.turnId
+          shortenPoll()
+        }
+        if (
+          item.type === 'done' ||
+          (item.type === 'error' && (item.turnId == null || activeTurnId == null || item.turnId === activeTurnId))
+        ) {
+          running = false
+          sawTerminal = true
+          activeTurnId = null
+        }
         send(`id: ${item.seq ?? ''}\ndata: ${JSON.stringify(item)}\n\n`)
+        if (!stopped && item.type === 'capture') {
+          log(sessionId, 'capture:delivery', {
+            source, seq: item.seq, cid: item.cid, writerInstance: item.instance,
+            // Cross-instance wall clocks can differ; this is not a measured duration.
+            eventAgeWallEstimateMs: typeof item.at === 'number' ? Date.now() - item.at : undefined,
+            ...timing,
+          })
+        }
         if (options.closeWhen?.(item)) {
           close()
           return true
         }
         return false
+      }
+      const deliverDraft = (draft: Awaited<ReturnType<typeof readDraft>>) => {
+        if (!draft || stopped) return
+        draftCursor = draft.cursor
+        if (!draft.item.draftClosed && !running) {
+          running = true
+          sawTerminal = false
+          shortenPoll()
+        }
+        deliver(draft.item, 'poll')
       }
       // A failed journal read ends the stream with an error line, unless the stream
       // already ended while the read was pending: the client left, or a terminal
@@ -75,64 +148,119 @@ export function createSessionEventStream(sessionId: string, options: EventStream
         send(`data: ${JSON.stringify({ type: 'error', text: `event journal unavailable: ${String((error as Error)?.message ?? error)}` })}\n\n`)
         close()
       }
-      // Every poll starts here, so no poll's failure goes unhandled.
-      const pollSoon = () => {
-        void poll().catch(fail)
-      }
-      const poll = async () => {
+      // Draft reads run on their own in-flight guard so a stalled readDraft (up to 1.5s)
+      // never blocks the current or next journal poll. If a draft settles while a journal
+      // poll is in flight, it is buffered until that poll's items are delivered so journal
+      // events always precede draft bytes from the same tick.
+      const startDraftRead = () => {
         if (stopped) return
-        if (polling) {
-          pollAgain = true
+        if (pollingDraft) {
+          pollDraftAgain = true
           return
         }
-        polling = true
-        if (pollTimer) clearTimeout(pollTimer)
-        pollTimer = null
+        pollingDraft = true
+        draftChecked = true
+        lastDraftReadMs = undefined
+        const started = performance.now()
+        void readDraft(sessionId, draftCursor).catch(() => null).then((draft) => {
+          if (stopped) return
+          lastDraftReadMs = Math.round(performance.now() - started)
+          if (draft) {
+            if (pollingEvents) pendingDraft = draft
+            else deliverDraft(draft)
+          }
+        }).finally(() => {
+          pollingDraft = false
+          if (!stopped && pollDraftAgain) {
+            pollDraftAgain = false
+            startDraftRead()
+          }
+        })
+      }
+      // Every journal poll starts here, so no poll's failure goes unhandled.
+      const pollEventsSoon = (scheduledDelayMs = 0) => {
+        void pollEvents(scheduledDelayMs).catch(fail)
+      }
+      const pollEvents = async (scheduledDelayMs: number) => {
+        if (stopped) return
+        if (pollingEvents) {
+          pollEventsAgain = true
+          return
+        }
+        pollingEvents = true
+        if (pollEventsTimer) clearTimeout(pollEventsTimer)
+        pollEventsTimer = null
+        let hadDraft = false
         try {
-          const [items, draft] = await Promise.all([readEvents(sessionId, cursor), readDraft(sessionId, draftCursor).catch(() => null)])
+          lastDraftReadMs = undefined
+          if (running || !draftChecked) startDraftRead()
+          const started = performance.now()
+          const items = await readEvents(sessionId, cursor)
+          if (stopped) return
+          const journalReadMs = Math.round(performance.now() - started)
+          const timing: DeliveryTiming = {
+            journalReadMs,
+            ...(lastDraftReadMs === undefined ? {} : { draftReadMs: lastDraftReadMs }),
+            pollScheduledDelayMs: scheduledDelayMs,
+          }
           for (const item of items) {
-            if (stopped || deliver(item)) return
+            if (stopped || deliver(item, 'poll', timing)) return
           }
           if (stopped) return
-          if (draft) {
-            draftCursor = draft.cursor
-            if (!draft.item.draftClosed) running = true
-            deliver(draft.item)
+          if (pendingDraft) {
+            const ready = pendingDraft
+            pendingDraft = null
+            hadDraft = true
+            deliverDraft(ready)
           }
-          pollDelayMs = items.length > 0 || draft ? 100 : Math.min(running ? 150 : options.maxIdleMs ?? 1000, Math.ceil(pollDelayMs * 1.5))
+          if (stopped) return
+          pollDelayMs = items.length > 0 || hadDraft ? 100 : Math.min(running ? 150 : options.maxIdleMs ?? 1000, Math.ceil(pollDelayMs * 1.5))
         } finally {
-          polling = false
+          pollingEvents = false
         }
         if (stopped) return
-        if (pollAgain) {
-          pollAgain = false
-          pollSoon()
+        if (pollEventsAgain) {
+          pollEventsAgain = false
+          pollEventsSoon(0)
           return
         }
-        pollTimer = setTimeout(pollSoon, pollDelayMs)
+        pollScheduledDelayMs = pollDelayMs
+        pollEventsTimer = setTimeout(pollEventsSoon, pollDelayMs, pollDelayMs)
       }
 
       // Same-process commits arrive here as they land. The next item in sequence is
-      // delivered at once; a gap means another instance wrote in between, so read
-      // the journal now instead of waiting for the timer.
+      // delivered at once (and shortens any long armed idle timer); a gap means another
+      // instance wrote in between, so read the journal now instead of waiting.
       onLocal = (item) => {
         if (stopped || typeof item.seq !== 'number' || item.seq <= cursor) return
         if (item.seq === cursor + 1) {
-          deliver(item)
-          pollDelayMs = 100
+          deliver(item, 'local')
+          shortenPoll()
         } else {
-          pollSoon()
+          pollEventsSoon(0)
         }
       }
       localEvents.on(sessionId, onLocal)
-      // A local write wakes the shared reader; bytes always come from the store,
-      // with its generation and offset, just as they do on another instance.
+      // A local draft write wakes only the draft reader; no wasted journal LRANGE.
       onLive = (item) => {
-        if (!stopped && item.type === 'design_draft') pollSoon()
+        if (!stopped && item.type === 'design_draft') startDraftRead()
       }
       localEvents.on(`${sessionId}:live`, onLive)
+      if (options.signal) {
+        onAbort = close
+        options.signal.addEventListener('abort', onAbort, { once: true })
+      }
+      if (!running && options.seedRunning) {
+        void options.seedRunning().then((active) => {
+          if (active && !running && !sawTerminal && !stopped) {
+            running = true
+            shortenPoll()
+            startDraftRead()
+          }
+        }).catch(() => {})
+      }
 
-      pollSoon()
+      pollEventsSoon(0)
       heartbeat = setInterval(() => send(': ping\n\n'), 15_000)
       if (options.wake) {
         options.wake()

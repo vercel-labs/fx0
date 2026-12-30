@@ -1,5 +1,6 @@
 import { createSessionEventStream } from '../../../lib/event-stream'
 import { followChat, renewTurnCredential } from '../../../lib/agent'
+import { getActiveTurn } from '../../../lib/journal'
 import { withSessionRoute } from '../../../lib/route-auth'
 
 export const maxDuration = 800
@@ -20,6 +21,8 @@ export const GET = withSessionRoute(async (request, { id: sessionId, host }) => 
   const stream = createSessionEventStream(sessionId, {
     afterSeq,
     maxLifetimeMs: STREAM_LIFETIME_MS,
+    seedRunning: () => getActiveTurn(sessionId).then((turn) => turn != null),
+    signal: request.signal,
     // An open chat keeps its transcript following libfx, including a turn whose
     // prompt route ended or crashed.
     wake: () => void followChat(host),

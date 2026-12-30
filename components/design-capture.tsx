@@ -103,8 +103,23 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
   for (const blob of reply.blobs) form.append('image', blob)
   const sentAt = Date.now()
   // The frame's timing comes from the design's own document: kept only as plain numbers.
-  const { fontsMs, libraryMs, encodeMs } = reply.timing ?? {}
-  const frame = [fontsMs, libraryMs, encodeMs].every(Number.isFinite) ? { fontsMs, libraryMs, encodeMs } as FrameTiming : null
+  const { fontsMs, libraryMs, encodeMs, phases: rawPhases } = reply.timing ?? {}
+  let phases: Record<string, number> | undefined
+  if (rawPhases && typeof rawPhases === 'object' && !Array.isArray(rawPhases)) {
+    const clean: Record<string, number> = {}
+    let count = 0
+    for (const [key, val] of Object.entries(rawPhases)) {
+      if (count >= 16) break
+      if (/^[a-zA-Z0-9_]{1,32}$/.test(key) && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        clean[key] = val
+        count++
+      }
+    }
+    if (count > 0) phases = clean
+  }
+  const frame = [fontsMs, libraryMs, encodeMs].every(Number.isFinite)
+    ? { fontsMs, libraryMs, encodeMs, ...(phases ? { phases } : {}) } as FrameTiming
+    : null
   const timing = {
     path: source.path, receivedAt: request.receivedAt, sentAt,
     previewWaitMs: source.askedAt - request.receivedAt, roundTripMs: sentAt - source.askedAt, frame,
