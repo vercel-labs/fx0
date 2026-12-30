@@ -8,7 +8,7 @@ const dataUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`
 const forward = (root, names) => names.map((name) =>
   `export const ${name} = (...args) => globalThis.__fx0Agent.${root}.${name}(...args)`).join('\n')
 const fakes = {
-  libfx: dataUrl(forward('libfx', ['createFxAgent', 'createFxEngine'])),
+  'libfx/node': dataUrl(forward('libfx', ['createFxAgent', 'createFxEngine'])),
   './journal': dataUrl(forward('journal', ['appendEvent', 'bindLibfxSession', 'chatOfLibfxSession', 'getActiveTurn'])),
   './draft-store': dataUrl(forward('drafts', ['storedDraftObserver','closeDraftCall'])),
   './turn-credential': dataUrl(forward('credentials', ['readTurnCredential', 'readExecutionFunding'])),
@@ -64,6 +64,28 @@ test('screenshots in one response take turns: a chat has one capture open at a t
   const screenshot = agentOptions.tools.find((tool) => tool.name === 'screenshot_design')
   assert.equal(screenshot.idempotent, true)
   assert.equal(screenshot.writes, true, 'a tool that writes never runs beside another call')
+  assert.equal(agentOptions.backend, 'native')
+})
+
+test('subagents require the native backend and inherit the parent tool idempotent/writes flags', async (t) => {
+  let subagentOptions = null
+  t.mock.method(globalThis.__fx0Agent.libfx, 'createFxEngine', async (options) => {
+    subagentOptions = options
+    return {
+      prompt: () => ({ result: Promise.resolve({ stopReason: 'end_turn' }), async *[Symbol.asyncIterator]() {} }),
+      close: async () => {},
+    }
+  })
+  await runSubagent({ toolHost: async () => ({}) }, { id: 'child-flags' }, 1, 'instructions', 'task', new AbortController().signal)
+  assert.equal(subagentOptions.backend, 'native')
+  const flags = (tools) => Object.fromEntries(tools
+    .filter((tool) => !tool.providerExecuted)
+    .map((tool) => [tool.name, { idempotent: tool.idempotent, writes: tool.writes }]))
+  const parent = flags(agentOptions.tools)
+  delete parent.subagent
+  assert.deepEqual(flags(subagentOptions.tools), parent)
+  assert.deepEqual(flags(subagentOptions.tools).read_design, { idempotent: true, writes: false })
+  assert.deepEqual(flags(subagentOptions.tools).screenshot_design, { idempotent: true, writes: true })
 })
 
 test('a recovered sponsored chat uses its recorded trial funding instead of requiring a customer card', async (t) => {

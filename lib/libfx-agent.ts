@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createFxAgent, createFxEngine, type FxAgent, type FxAgentHostTool, type FxEffort, type FxHostTool, type FxSession, type FxToolContext } from 'libfx'
+import { createFxAgent, createFxEngine, type FxAgent, type FxAgentHostTool, type FxEffort, type FxHostTool, type FxSession, type FxToolContext } from 'libfx/node'
 import { createTools, type ToolHost } from './tools'
 import { gatewayFetch, type GatewayError, type DesignDraftObserver } from './gateway-session'
 import { readExecutionFunding } from './turn-credential'
@@ -207,6 +207,9 @@ export function durableAgent(runtime: ChatRuntime, instructions: string): FxAgen
   if (g.__fx0LibfxAgent) return g.__fx0LibfxAgent
   const drafts = createDraftContext()
   g.__fx0LibfxAgent = createFxAgent({
+    // Require the N-API addon instead of silently falling back to WASM when the
+    // optional @libfx/libfx-* package is missing (darwin/linux x64/arm64 are covered).
+    backend: 'native',
     // No durability option: libfx picks its default, Vercel's World and Queues
     // on Vercel and local files elsewhere. On Vercel a prompt runs its turn in
     // the request that sent it, with no queue hop, and Vercel Queues keeps the
@@ -274,6 +277,7 @@ export async function runSubagent(
   // The parent turn's settings, even if the chat's were changed since it started.
   const pinned = active?.id === turnId ? active.settings : undefined
   const engine = await createFxEngine({
+    backend: 'native',
     apiKey: 'session-authenticated',
     fetch: chatFetch(async () => chatId, () => turnId, `subagent:${crypto.randomUUID()}`, runtime.watchDraft),
     model: pinned
@@ -283,6 +287,8 @@ export async function runSubagent(
     tools: [
       ...createTools(await runtime.toolHost(chatId, turnId, signal), { allowSubagent: false }).map(tool => ({
         ...tool,
+        idempotent: IDEMPOTENT.has(tool.name),
+        writes: WRITES.has(tool.name),
         async execute(input: unknown, ctx: FxToolContext) {
           try { return await tool.execute(input, ctx) } finally {
             if (tool.name === 'publish_design') await closeDraftCall(chatId, ctx.executionId).catch(() => {})

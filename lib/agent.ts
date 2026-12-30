@@ -287,7 +287,6 @@ export async function submitPrompt(
     const prompted = !!(images?.length || submitted.idle || submitted.trialChat)
     if (prompted) {
       const turn = session.prompt(input, { messageId: `m${id}` })
-      void turn.result.catch(() => {})
       await turn.accepted
     } else {
       await session.steer(input, { messageId: `m${id}` })

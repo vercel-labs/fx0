@@ -54,6 +54,16 @@ export function assertGenerationCredential(host: SessionState): void {
 }
 
 const PUBLIC_METADATA = ['/v1/models', '/coding-agent/v1/models']
+const MODEL_CATALOG_PATH = '/coding-agent/v1/models'
+const MODEL_CATALOG_TTL_MS = 5 * 60_000
+// Single-entry in-memory cache for the public Gateway catalog (same response for
+// every caller; origin is pinned above and no auth headers are sent). Mirrors
+// app/api/models/route.ts's 5-minute TTL so new engines skip repeated fetches.
+let modelCatalogCache: { url: string; at: number; body: string; contentType: string } | null = null
+
+export function clearModelCatalogCache(): void {
+  modelCatalogCache = null
+}
 
 export interface GatewayError { status: number; type: string | null; code: string | null; message: string | null }
 
@@ -205,7 +215,25 @@ function transport(
     // a 401 there made it drop fast mode ("Fast mode is unavailable…"). Send it bare.
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
     if (method === 'GET' && PUBLIC_METADATA.some((path) => url.pathname === path || url.pathname.startsWith(`${path}/`))) {
-      return fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal: init?.signal })
+      const cacheable = url.pathname === MODEL_CATALOG_PATH && !url.search
+      const key = `${url.origin}${url.pathname}`
+      if (cacheable && modelCatalogCache && modelCatalogCache.url === key && Date.now() - modelCatalogCache.at < MODEL_CATALOG_TTL_MS) {
+        init?.signal?.throwIfAborted()
+        return new Response(modelCatalogCache.body, { status: 200, headers: { 'content-type': modelCatalogCache.contentType } })
+      }
+      const response = await fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal: init?.signal })
+      const contentType = response.headers.get('content-type') ?? ''
+      if (cacheable && response.status === 200 && contentType.split(';', 1)[0].trim().toLowerCase() === 'application/json') {
+        const body = await response.text()
+        try {
+          JSON.parse(body)
+          modelCatalogCache = { url: key, at: Date.now(), body, contentType }
+        } catch {
+          // Leave malformed bodies uncached and return them to the caller as-is.
+        }
+        return new Response(body, { status: 200, statusText: response.statusText, headers: { 'content-type': contentType } })
+      }
+      return response
     }
     const credential = session()
     const headers = new Headers(input instanceof Request ? input.headers : undefined)
