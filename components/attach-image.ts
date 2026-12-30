@@ -72,43 +72,47 @@ async function finish(blob: Blob, source: ImageSource): Promise<NormalizedImage>
 export async function normalizeImage(file: File, { webp = true } = {}): Promise<NormalizedImage> {
   if (file.size > MAX_SOURCE_BYTES) throw new Error('the selected image is larger than 40 MB.')
   const source = await decode(file)
-  if (source.width * source.height > MAX_SOURCE_PIXELS) throw new Error('the selected image has too many pixels.')
-  const original = imageSource(file.name, source.width, source.height)
-  // Already small enough: sent as is, so a GIF keeps its animation and nothing is re-encoded.
-  const small = file.size <= TARGET_BYTES && Math.max(source.width, source.height) <= MAX_SIDE
-  if (small && (KEPT_AS_IS.includes(file.type) || file.type === 'image/gif')) return finish(file, original)
+  try {
+    if (source.width * source.height > MAX_SOURCE_PIXELS) throw new Error('the selected image has too many pixels.')
+    const original = imageSource(file.name, source.width, source.height)
+    // Already small enough: sent as is, so a GIF keeps its animation and nothing is re-encoded.
+    const small = file.size <= TARGET_BYTES && Math.max(source.width, source.height) <= MAX_SIDE
+    if (small && (KEPT_AS_IS.includes(file.type) || file.type === 'image/gif')) return finish(file, original)
 
-  const canvas = document.createElement('canvas')
-  const context = canvas.getContext('2d')
-  if (!context) throw new Error('unable to read the selected image.')
-  let transparent: boolean | null = null
-  let smallest: Blob | null = null
-  for (const side of [MAX_SIDE, 1600, 1200]) {
-    const scale = Math.min(1, side / Math.max(source.width, source.height))
-    canvas.width = Math.max(1, Math.round(source.width * scale))
-    canvas.height = Math.max(1, Math.round(source.height * scale))
-    context.clearRect(0, 0, canvas.width, canvas.height)
-    context.drawImage(source, 0, 0, canvas.width, canvas.height)
-    for (const quality of [0.82, 0.7, 0.55]) {
-      let blob = webp ? await encode(canvas, 'image/webp', quality) : null
-      // Safari can hand back PNG for WebP; then PNG keeps transparency, JPEG the rest.
-      if (!blob || blob.type !== 'image/webp') {
-        transparent ??= hasTransparency(context, canvas.width, canvas.height)
-        if (transparent) blob = await encode(canvas, 'image/png', 1)
-        else {
-          context.globalCompositeOperation = 'destination-over'
-          context.fillStyle = '#fff'
-          context.fillRect(0, 0, canvas.width, canvas.height)
-          context.globalCompositeOperation = 'source-over'
-          blob = await encode(canvas, 'image/jpeg', quality)
+    const canvas = document.createElement('canvas')
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('unable to read the selected image.')
+    let transparent: boolean | null = null
+    let smallest: Blob | null = null
+    for (const side of [MAX_SIDE, 1600, 1200]) {
+      const scale = Math.min(1, side / Math.max(source.width, source.height))
+      canvas.width = Math.max(1, Math.round(source.width * scale))
+      canvas.height = Math.max(1, Math.round(source.height * scale))
+      context.clearRect(0, 0, canvas.width, canvas.height)
+      context.drawImage(source, 0, 0, canvas.width, canvas.height)
+      for (const quality of [0.82, 0.7, 0.55]) {
+        let blob = webp ? await encode(canvas, 'image/webp', quality) : null
+        // Safari can hand back PNG for WebP; then PNG keeps transparency, JPEG the rest.
+        if (!blob || blob.type !== 'image/webp') {
+          transparent ??= hasTransparency(context, canvas.width, canvas.height)
+          if (transparent) blob = await encode(canvas, 'image/png', 1)
+          else {
+            context.globalCompositeOperation = 'destination-over'
+            context.fillStyle = '#fff'
+            context.fillRect(0, 0, canvas.width, canvas.height)
+            context.globalCompositeOperation = 'source-over'
+            blob = await encode(canvas, 'image/jpeg', quality)
+          }
         }
+        if (!blob) continue
+        if (!smallest || blob.size < smallest.size) smallest = blob
+        if (blob.size <= TARGET_BYTES) return finish(blob, original)
+        if (blob.type === 'image/png') break
       }
-      if (!blob) continue
-      if (!smallest || blob.size < smallest.size) smallest = blob
-      if (blob.size <= TARGET_BYTES) return finish(blob, original)
-      if (blob.type === 'image/png') break
     }
+    if (!smallest) throw new Error('unable to read the selected image.')
+    return finish(smallest, original)
+  } finally {
+    if ('close' in source && typeof source.close === 'function') source.close()
   }
-  if (!smallest) throw new Error('unable to read the selected image.')
-  return finish(smallest, original)
 }

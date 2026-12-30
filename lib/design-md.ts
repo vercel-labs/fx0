@@ -23,9 +23,10 @@ export const DESIGN_MD_CATALOG: readonly DesignMdOption[] = [
   { id: 'coinbase', name: 'Coinbase', description: 'Clean blue identity, trust-focused, institutional feel.' },
 ]
 
-// Room for the largest published DESIGN.md (Atlassian's, 81 KB). The whole file
-// goes into every model request of the chat, so it stays bounded.
-export const DESIGN_MD_MAX_BYTES = 100 * 1024
+// Bounded so DESIGN_INSTRUCTIONS + prompt wrapper + max 80-char filename + subagent
+// suffix + DESIGN.md stay inside libfx's 64 KiB maxInstructionsBytes limit.
+export const DESIGN_MD_MAX_BYTES = 55 * 1024
+export const DESIGN_MD_LIMIT_ERROR = 'design.md must be 55 KB or smaller.'
 
 // What the journal stores for a chat and the agent reads into its instructions.
 export interface DesignMdInput {
@@ -43,7 +44,7 @@ export function checkDesignMdUpload(fileName: unknown, text: unknown): DesignMdI
   const normalized = text.replace(/\r\n?/g, '\n')
   if (normalized.includes('\u0000')) return { error: 'design.md must be a text file.' }
   if (!normalized.trim()) return { error: 'design.md is empty.' }
-  if (byteLength(normalized) > DESIGN_MD_MAX_BYTES) return { error: 'design.md must be 100 KB or smaller.' }
+  if (byteLength(normalized) > DESIGN_MD_MAX_BYTES) return { error: DESIGN_MD_LIMIT_ERROR }
   const base = typeof fileName === 'string' ? fileName.split(/[\\/]/).at(-1)?.trim() : ''
   return { name: (base || 'design.md').slice(0, 80), source: 'upload', text: normalized }
 }

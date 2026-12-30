@@ -32,7 +32,7 @@ export function assetReference(value: string): string | null {
 // fetched and embedded before the design runs (lib/google-fonts.ts); it is never an image.
 export const MAX_FONT_STYLESHEETS = 4
 // It must name a family: an unquoted href ends at its first "=" in fx0's parser.
-const GOOGLE_FONTS_STYLESHEET = /^https:\/\/fonts\.googleapis\.com\/css2?\?(?:[^\s"'<>()\\]*&)?family=[^\s"'<>()\\]+$/
+const GOOGLE_FONTS_STYLESHEET = /^https:\/\/fonts\.googleapis\.com\/css2?\?(?:[^\s"'<>()\\&]*&)*family=[^\s"'<>()\\]+$/
 const GOOGLE_FONTS_ORIGIN = /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\/?$/
 export function googleFontsStylesheetUrl(value: string): string | null {
   const url = value.trim()
@@ -479,7 +479,7 @@ function isEmbeddedSrcset(tag: string, value: string): boolean {
   if (comma < 0 || decoded.indexOf(',', comma + 1) >= 0) return false
   const metadata = decoded.slice(0, comma)
   const payload = decoded.slice(comma + 1)
-  return /^data:image\/[a-z0-9.+-]+(?:;[^,\s]*)*$/i.test(metadata) && /^\S+(?:\s+(?:\d+(?:\.\d+)?[wx]))?$/.test(payload)
+  return /^data:image\/[a-z0-9.+-]+(?:;[^;,\s]*)*$/i.test(metadata) && /^\S+(?:\s+(?:\d+(?:\.\d+)?[wx]))?$/.test(payload)
 }
 
 interface SrcsetCandidate {
@@ -781,6 +781,52 @@ function cssUrlToken(source: string, lower: string, index: number, limit: number
   return source[index] === ')' ? { value, end: index + 1 } : null
 }
 
+function findSingleTagBounds(
+  normalized: string,
+  tag: string,
+): { openStart: number; openEnd: number; closeStart: number; closeEnd: number } | null {
+  const openNeedle = `<${tag}`
+  let openStart = -1
+  let openEnd = -1
+  for (let cursor = 0; ; ) {
+    const start = normalized.indexOf(openNeedle, cursor)
+    if (start < 0) break
+    const after = start + openNeedle.length
+    const boundary = normalized[after]
+    if (boundary === '>' || (boundary !== undefined && /\s/.test(boundary))) {
+      const end = boundary === '>' ? after : normalized.indexOf('>', after + 1)
+      if (end < 0) break
+      if (openStart >= 0) return null
+      openStart = start
+      openEnd = end + 1
+      cursor = openEnd
+    } else {
+      cursor = after
+    }
+  }
+  if (openStart < 0) return null
+
+  const closeNeedle = `</${tag}`
+  let closeStart = -1
+  let closeEnd = -1
+  for (let cursor = 0; ; ) {
+    const start = normalized.indexOf(closeNeedle, cursor)
+    if (start < 0) break
+    let after = start + closeNeedle.length
+    while (after < normalized.length && /\s/.test(normalized[after])) after++
+    if (normalized[after] === '>') {
+      if (closeStart >= 0) return null
+      closeStart = start
+      closeEnd = after + 1
+      cursor = closeEnd
+    } else {
+      cursor = start + closeNeedle.length
+    }
+  }
+  if (closeStart < 0) return null
+  return { openStart, openEnd, closeStart, closeEnd }
+}
+
 export function validateDesignArtifactHtml(html: string, { remoteImages = remoteImagesEnabled() } = {}): DesignArtifactValidation {
   const source = normalizeDesignArtifactHtml(html)
   const bytes = Buffer.byteLength(source, 'utf8')
@@ -799,19 +845,21 @@ export function validateDesignArtifactHtml(html: string, { remoteImages = remote
     return { ok: false, error: 'design artifact must not contain markup declarations' }
   }
 
-  const requiredTags = ['html', 'head', 'body'] as const
-  for (const tag of requiredTags) {
-    const openings = source.match(new RegExp(`<${tag}(?:\\s[^>]*)?>`, 'gi'))?.length ?? 0
-    const closings = source.match(new RegExp(`</${tag}\\s*>`, 'gi'))?.length ?? 0
-    if (openings !== 1 || closings !== 1) {
-      return { ok: false, error: `design artifact must contain exactly one <${tag}> element` }
-    }
-  }
+  const normalized = source.toLowerCase()
+  const htmlBounds = findSingleTagBounds(normalized, 'html')
+  if (!htmlBounds) return { ok: false, error: 'design artifact must contain exactly one <html> element' }
+  const headBounds = findSingleTagBounds(normalized, 'head')
+  if (!headBounds) return { ok: false, error: 'design artifact must contain exactly one <head> element' }
+  const bodyBounds = findSingleTagBounds(normalized, 'body')
+  if (!bodyBounds) return { ok: false, error: 'design artifact must contain exactly one <body> element' }
 
   if (
-    !/<html(?:\s[^>]*)?>[\s\S]*<head(?:\s[^>]*)?>[\s\S]*<\/head\s*>[\s\S]*<body(?:\s[^>]*)?>[\s\S]*<\/body\s*>[\s\S]*<\/html\s*>\s*$/i.test(
-      source,
-    )
+    htmlBounds.openEnd > headBounds.openStart ||
+    headBounds.openEnd > headBounds.closeStart ||
+    headBounds.closeEnd > bodyBounds.openStart ||
+    bodyBounds.openEnd > bodyBounds.closeStart ||
+    bodyBounds.closeEnd > htmlBounds.closeStart ||
+    normalized.slice(htmlBounds.closeEnd).trim().length > 0
   ) {
     return { ok: false, error: 'design artifact must be one complete html document with head and body' }
   }

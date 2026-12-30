@@ -9,7 +9,7 @@ import { normalizeImage } from './attach-image'
 import type { ImageSource } from '../lib/image-source'
 import { Button } from './ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
-import { checkDesignMdUpload, DESIGN_MD_CATALOG, DESIGN_MD_MAX_BYTES } from '../lib/design-md'
+import { checkDesignMdUpload, DESIGN_MD_CATALOG, DESIGN_MD_LIMIT_ERROR, DESIGN_MD_MAX_BYTES } from '../lib/design-md'
 import { fastClick } from '../lib/fast-click'
 import { PROMPT_IMAGE_MAX_COUNT, PROMPT_IMAGES_MAX_BASE64, PROMPT_TEXT_LIMIT_ERROR, PROMPT_TEXT_MAX_BYTES, promptTextBytes } from '../lib/prompt-limits'
 import { focusPrompt, registerPrompt } from '../lib/prompt-focus'
@@ -324,7 +324,7 @@ export default function Composer({
     focusPrompt()
     setAttachmentError('')
     if (file.size > DESIGN_MD_MAX_BYTES) {
-      setAttachmentError('design.md must be 100 KB or smaller.')
+      setAttachmentError(DESIGN_MD_LIMIT_ERROR)
       return
     }
     try {

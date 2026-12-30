@@ -207,3 +207,11 @@ test('font budgets stop further batches and bound serialized CSS even when a fil
   const aliased = await compileGoogleFontCss(aliases, async () => Buffer.alloc(200_000))
   assert.ok(aliased.length <= MAX_EMBEDDED_FONT_CSS_LENGTH, 'reusing bytes in another rule still consumes CSS budget')
 })
+
+test('compileGoogleFontCss scans comment-heavy input in linear time', async () => {
+  const evil = '/*   '.repeat(5000) + '@font-face{font-family:"Inter";src:url(https://fonts.gstatic.com/s/i.woff2) format("woff2");}'
+  const start = performance.now()
+  const css = await compileGoogleFontCss(evil, async () => Buffer.from('wOF2'))
+  assert.ok(performance.now() - start < 250)
+  assert.match(css, /font-family:"Inter"/)
+})

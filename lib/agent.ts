@@ -250,7 +250,7 @@ export async function submitPrompt(
   submitter?: SessionData,
   assets?: PendingDesignAssets,
   imageSizes?: PromptImageSize[],
-): Promise<{ id: number; seq: number; trialChat: boolean }> {
+): Promise<{ id: number; seq: number; trialChat: boolean; rejected?: boolean }> {
   // A turn needs at least 15 minutes left on the credential it bills; libfx runs
   // it, including a crash recovery, within that.
   const credential = submitter ?? host.gatewaySession
@@ -262,6 +262,7 @@ export async function submitPrompt(
   log(host.id, 'prompt:submitted', { id: submitted.id, clientId, imageCount: images?.length ?? 0, idle: submitted.idle })
   const id = submitted.id
   let accepted: FxSession | null = null
+  let rejected = false
   try {
     // Pinned before libfx sees the message: whether it starts a turn or joins
     // the running one, no turn can run without its funding record.
@@ -304,10 +305,11 @@ export async function submitPrompt(
     log(host.id, 'prompt:rejected', { id, error: errorText(error) })
     // A turn already admitted must not go on naming images that were never stored.
     if (accepted) await accepted.cancel().catch(() => {})
+    else rejected = true
     const text = accepted ? 'The attached images could not be stored. Send the message again.' : `prompt rejected: ${errorText(error)}`
     await emit(host, { type: 'error', id, turnId: id, text })
   }
-  return { id, seq: submitted.event.seq ?? 0, trialChat: submitted.trialChat }
+  return { id, seq: submitted.event.seq ?? 0, trialChat: submitted.trialChat, ...(rejected ? { rejected: true } : {}) }
 }
 
 // A token the same login renewed for the same team reaches that login's running

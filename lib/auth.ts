@@ -216,20 +216,30 @@ export function createRefreshCoordinator(boundary: { fetch: typeof fetch; cache:
       const prior = await cached()
       if (prior) return prior
       const owner = randomHandle()
-      if (!await boundary.cache.acquire(key, owner, REFRESH_LEASE_SECONDS)) {
+      let acquired = await boundary.cache.acquire(key, owner, REFRESH_LEASE_SECONDS)
+      if (!acquired) {
         const deadline = Date.now() + REFRESH_WAIT_MS
         do {
           await new Promise((resolve) => setTimeout(resolve, 100))
           const result = await cached()
           if (result) return result
+          if (await boundary.cache.acquire(key, owner, REFRESH_LEASE_SECONDS)) {
+            acquired = true
+            break
+          }
         } while (Date.now() < deadline)
+      }
+      if (!acquired) {
         // Do not exchange a stale token while another instance owns its lease.
         logAuth('auth:refresh:wait_timeout', { rt }, 'error')
         return { status: 'transient' }
       }
       // Another owner may have published between our first read and acquire.
       const raced = await cached()
-      if (raced) return raced
+      if (raced) {
+        await boundary.cache.release?.(key, owner).catch(() => {})
+        return raced
+      }
       const result = await exchange(refreshToken)
       if (result.status === 'transient') {
         // Not published: the refresh token is still unused, so the next request on

@@ -81,7 +81,7 @@ export async function fetchUi(input: string, init?: RequestInit): Promise<Respon
     void response.body?.cancel().catch(() => {})
     throw authFailure
   }
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401 || (response.status === 403 && response.headers.get('x-fx0-bot-blocked') !== '1')) {
     void response.body?.cancel().catch(() => {})
     // Keep the app visible. The prompt gate owns the optional sign-in dialog;
     // a background request must never navigate away or discard an unsent draft.
