@@ -38,7 +38,7 @@ import DesignExport from './design-export'
 import { Skeleton } from './ui/skeleton'
 import PreviewPane, { type PreviewSource } from './preview-pane'
 import { CapturePreviews, type CapturePreview } from './capture-preview'
-import DesignCapture, { acknowledgeCapture, type CaptureRequest } from './design-capture'
+import DesignCapture, { acknowledgeCapture, reportCaptureFailure, type CaptureRequest } from './design-capture'
 import { CAPTURE_ACK_DELAY_MS, captureWidth } from '../lib/capture-protocol'
 import Sidebar from './sidebar'
 import SidebarGestures, { type SidebarGestureControls } from './sidebar-gestures'
@@ -284,6 +284,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [previews, setPreviews] = useState<CapturePreview[]>([])
   const [captureQueue, setCaptureQueue] = useState<CaptureRequest[]>([])
   const captureRequest = captureQueue[0] ?? null
+  const captureQueueRef = useRef<CaptureRequest[]>([])
+  captureQueueRef.current = captureQueue
   const seenCaptureCidsRef = useRef<Set<string>>(new Set())
   const captureAckTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
   const clearCaptureAckTimer = useCallback((cid: string) => {
@@ -295,7 +297,15 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   }, [])
   useEffect(() => {
     const timers = captureAckTimersRef.current
+    const onPageHide = () => {
+      for (const req of captureQueueRef.current) {
+        void reportCaptureFailure(req, 'capture-failed', { keepalive: true })
+      }
+      captureQueueRef.current = []
+    }
+    window.addEventListener('pagehide', onPageHide)
     return () => {
+      window.removeEventListener('pagehide', onPageHide)
       for (const timer of timers.values()) clearTimeout(timer)
       timers.clear()
     }
@@ -776,7 +786,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
             onSettled: () => clearCaptureAckTimer(cid),
             cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
             ...(item.captureToken ? { token: item.captureToken } : {}),
-            ...(width ? { width, offscreen: true } : {}),
+            ...(width ? { width } : {}),
           }
           setCaptureQueue((queue) => [...queue, request])
           // Fast captures finish and upload directly; only send ?ack=1 when still pending
@@ -2224,8 +2234,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         )}
         {captureRequest && (captureRequest.offscreen || !previewOpen) && (
           <DesignCapture
-            key={captureRequest.cid}
             request={captureRequest}
+            accessAllowed={!authBlocked && signOutStatus == null}
             onDone={(cid) => {
               clearCaptureAckTimer(cid)
               setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))

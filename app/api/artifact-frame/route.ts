@@ -1,6 +1,6 @@
 import { ARTIFACT_IMAGE_PATH, artifactImageSrc } from '../../../lib/artifact-image'
 import { DESIGN_ARTIFACT_EMBEDDED_CSP, designFrameCsp, designFrameHtml, googleFontStylesheets, normalizeDesignArtifactHtml, prepareDesignArtifactHtml, remoteImagesEnabled } from '../../../lib/design-artifact'
-import { DESIGN_CAPTURE_RELAY, designCaptureScript } from '../../../lib/design-capture'
+import { DESIGN_CAPTURE_RELAY, designCaptureStub } from '../../../lib/design-capture'
 import { embedGoogleFonts } from '../../../lib/google-fonts'
 import { PREVIEW_PROTOCOL, type PreviewPayload } from '../../../lib/preview-update'
 import { cachedGoogleFontCss } from '../../../lib/remote-image-cache'
@@ -78,8 +78,9 @@ const serveFrame = withSessionRoute(async (request, { id: sessionId, user }) => 
       artifact != null ? 'This design could not be prepared for preview.'
         : past ? 'This version is not in the history.' : 'No design artifact has been published for this session.'
     }</p></body></html>`
-  // Every preview is photographed where it is (lib/design-capture.ts): the wrapper gives each child document its own capture runtime.
-  const html = designFrameHtml(preparedArtifact, readyToken, images, payload ?? undefined, { relay: DESIGN_CAPTURE_RELAY, script: designCaptureScript })
+  // Every preview carries only the lightweight capture stub (~3.5 KB); the ~95 KB capture
+  // library is fetched once on demand from /api/capture-runtime when a capture is requested.
+  const html = designFrameHtml(preparedArtifact, readyToken, images, payload ?? undefined, { relay: DESIGN_CAPTURE_RELAY, script: designCaptureStub })
   return new Response(html, {
     status: artifact == null ? 404 : prepared == null ? 422 : 200,
     headers: {

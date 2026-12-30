@@ -299,7 +299,10 @@ function designArtifactBootstrap(readyToken?: string): string {
   const heartbeat = readyToken
     ? `const token=${JSON.stringify(readyToken)};const send=type=>parent.postMessage({type,token},"*");send("heartbeat");setInterval(()=>send("heartbeat"),500);addEventListener("load",()=>{send("ready");requestAnimationFrame(()=>requestAnimationFrame(()=>send("painted")))},{once:true});addEventListener("click",event=>{const link=event.target instanceof Element&&event.target.closest("a[href]");const url=link?link.getAttribute("href")||"":"";if(/^https:/i.test(url)){event.preventDefault();parent.postMessage({type:"open",token,url},"*")}},true);`
     : ''
-  return `<script>(()=>{for(const name of ["RTCPeerConnection","webkitRTCPeerConnection","RTCIceGatherer"]){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,configurable:false})}catch{}}${heartbeat}})()</script>`
+  // Epoch-gated pause/resume for requestAnimationFrame so screenshot capture can suspend
+  // live animation loops (which stall rasterization/encoding) and resume them cleanly.
+  const rafControl = `const _raf=requestAnimationFrame.bind(globalThis),_caf=cancelAnimationFrame.bind(globalThis);let _re=0,_rp=false,_rq=[],_rid=0;const _rm=new Map();Object.defineProperty(globalThis,"__fx0RafPause",{value(p){if(p){if(!_rp){_rp=true;_re++;}}else if(_rp){_rp=false;const q=_rq;_rq=[];for(const[id,cb]of q){if(_rm.delete(id))_raf(cb);}}},configurable:false,writable:false});globalThis.requestAnimationFrame=cb=>{const id=++_rid,e=_re;const n=_raf(ts=>{_rm.delete(id);if(_rp&&e<_re){_rm.set(id,0);_rq.push([id,cb]);return;}cb(ts);});_rm.set(id,n);return id;};globalThis.cancelAnimationFrame=id=>{const n=_rm.get(id);if(n!==undefined){_rm.delete(id);if(n)_caf(n);}};`
+  return `<script>(()=>{for(const name of ["RTCPeerConnection","webkitRTCPeerConnection","RTCIceGatherer"]){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,configurable:false})}catch{}}${rafControl}${heartbeat}})()</script>`
 }
 
 function escapeAttribute(value: string): string {
