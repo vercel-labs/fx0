@@ -905,6 +905,75 @@ test('reopening a running chat with joined follow-ups keeps streaming drafts and
   assert.equal(preview().draft, null, 'a completed turn rejects late draft bytes after reopening')
 })
 
+test('draft prompt ingests seq 1 before React re-renders the promoted session and keeps GET /api/events paused', async (t) => {
+  t.mock.method(console, 'info', () => {})
+  let controller
+  const ui = browser(t, {
+    '/api/prompt?session=new': () => new Response(new ReadableStream({
+      start(c) {
+        controller = c
+        const encoder = new TextEncoder()
+        c.enqueue(encoder.encode(
+          'id: 1\ndata: {"type":"user","seq":1,"id":1,"text":"Hello","at":1}\n\n' +
+          'id: 2\ndata: {"type":"turn_start","seq":2,"id":1,"turnId":1,"at":2}\n\n' +
+          'id: 3\ndata: {"type":"text","seq":3,"turnId":1,"delta":"Hello live"}\n\n',
+        ))
+      },
+    }), { headers: { 'content-type': 'text/event-stream', 'x-fx0-session': 'fresh-chat' } }),
+    '/api/events?session=fresh-chat&after=0': () => new Response('', { headers: { 'content-type': 'text/event-stream' } }),
+    '/api/events?session=fresh-chat&after=3': () => new Response('', { headers: { 'content-type': 'text/event-stream' } }),
+  })
+  const app = mount(t, ui, { ...guestBoot, user: { id: 'owner', name: 'Owner' }, sessionId: 'draft' })
+  app.handle().restoreDraft({ text: 'Hello', images: [], designMd: null })
+  app.render()
+  app.send()
+  // Let POST resolve and enqueue seq 1..3 BEFORE app.render() commits setSessionId('fresh-chat').
+  for (let i = 0; i < 6; i++) await tick()
+  app.render()
+  app.chat.flush()
+  const entries = find(app.tree(), (node) => node.type === Transcript).props.entries
+  assert.ok(entries.some((entry) => entry.type === 'text' && entry.text === 'Hello live'), 'seq 1..3 must not be dropped/stalled waiting for render')
+  assert.equal(ui.requests.some(({ url }) => url.startsWith('/api/events')), false, 'background GET /api/events stays paused while POST stream is open')
+  controller.close()
+  for (let i = 0; i < 4; i++) await tick()
+})
+
+test('prompt stream releases GET /api/events pause after gap fallback timer when an earlier seq is missing', async (t) => {
+  t.mock.method(console, 'info', () => {})
+  let controller
+  const ui = browser(t, {
+    '/api/prompt?session=new': () => new Response(new ReadableStream({
+      start(c) {
+        controller = c
+        c.enqueue(new TextEncoder().encode(
+          'id: 2\ndata: {"type":"text","seq":2,"turnId":1,"delta":"After gap"}\n\n',
+        ))
+      },
+    }), { headers: { 'content-type': 'text/event-stream', 'x-fx0-session': 'gap-chat' } }),
+    '/api/events?session=gap-chat&after=0': () => new Response(
+      'id: 1\ndata: {"type":"user","seq":1,"id":1,"text":"Hello","at":1}\n\n',
+      { headers: { 'content-type': 'text/event-stream' } },
+    ),
+  })
+  const app = mount(t, ui, { ...guestBoot, user: { id: 'owner', name: 'Owner' }, sessionId: 'draft' })
+  app.handle().restoreDraft({ text: 'Hello', images: [], designMd: null })
+  app.render()
+  app.send()
+  for (let i = 0; i < 6; i++) await tick()
+  app.render()
+  app.chat.flush()
+  assert.equal(ui.requests.some(({ url }) => url.startsWith('/api/events')), false, 'paused before gap timer fires')
+  for (const run of ui.timers.splice(0)) run()
+  for (const run of ui.timers.splice(0)) run()
+  for (let i = 0; i < 6; i++) await tick()
+  app.render()
+  assert.ok(ui.requests.some(({ url }) => url === '/api/events?session=gap-chat&after=0'), 'gap timer resumes GET /api/events from cursor 0')
+  const entries = find(app.tree(), (node) => node.type === Transcript).props.entries
+  assert.ok(entries.some((entry) => entry.type === 'text' && entry.text === 'After gap'), 'buffered seq 2 flushes once GET /api/events supplies seq 1')
+  controller.close()
+  for (let i = 0; i < 4; i++) await tick()
+})
+
 test('background 401/403 leaves UI visible and opens no modal until an explicit send', (t) => {
   const ui = browser(t)
   const app = mount(t, ui)

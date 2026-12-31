@@ -88,6 +88,7 @@ const DRAFT_RESERVATION_WAIT_MS = 500
 const STREAM_BACKOFF_BASE_MS = 1_000
 const STREAM_BACKOFF_MAX_MS = 30_000
 const STREAM_RAPID_EOF_MS = 1_000
+const PROMPT_GAP_FALLBACK_MS = 1_000
 
 function streamBackoffMs(failures: number): number {
   const base = Math.min(STREAM_BACKOFF_MAX_MS, STREAM_BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 5))
@@ -1316,6 +1317,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     const state = transcriptState(snapshot.transcript)
     cacheSession(id, snapshot)
     activeSession.current = id
+    privateAccess.current = !signedOut.current && authAllowed.current && id !== 'draft'
     promptStreams.current.clear()
     eventDelivery.reset(state.lastSeq, state.view.artifactRevision)
     // Joined follow-up message IDs can exceed the active turn's ID. Only
@@ -1447,6 +1449,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setChatMenuOpen(false)
     setSessionId('draft')
     activeSession.current = 'draft'
+    privateAccess.current = false
     promptStreams.current.clear()
     currentView.current = DEFAULT_VIEW
     // A draft is a chat with no events. Reset the per-chat stream state the way
@@ -1654,8 +1657,21 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     let sawTurnStart = false
     let promptAdmitted = false
     let watchdog: ReturnType<typeof setInterval> | null = null
+    let gapTimer: ReturnType<typeof setTimeout> | null = null
     let promptStreamToken: symbol | null = null
     let promptStreamSession = ''
+    const releasePromptStream = () => {
+      if (gapTimer) { clearTimeout(gapTimer); gapTimer = null }
+      if (!promptStreamToken) return
+      const token = promptStreamToken
+      promptStreamToken = null
+      const activeTokens = promptStreams.current.get(promptStreamSession)
+      const removed = activeTokens?.delete(token) ?? false
+      if (activeTokens && activeTokens.size === 0) promptStreams.current.delete(promptStreamSession)
+      if (removed && !hasActivePromptStream(promptStreamSession) && activeSession.current === promptStreamSession) {
+        chatStreamResume.current()
+      }
+    }
 
     const markDeliveryFailed = (message: string) => {
       setEntries((current) => [
@@ -1750,6 +1766,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         setActivityStarts((starts) => renameActivity(starts, targetSession, created))
         if (activeSession.current === targetSession) {
           activeSession.current = created
+          privateAccess.current = !signedOut.current && authAllowed.current && created !== 'draft'
           setSessionId(created)
           const url = new URL(window.location.href)
           url.searchParams.set('s', created)
@@ -1797,7 +1814,16 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
           })
         }
         ingest(targetSession, parsed, responseSeq)
-        if (parsed.seq != null) responseSeq = Math.max(responseSeq, parsed.seq)
+        if (parsed.seq != null) {
+          responseSeq = Math.max(responseSeq, parsed.seq)
+          if (promptStreamToken && activeSession.current === targetSession) {
+            if (eventDelivery.cursor >= responseSeq) {
+              if (gapTimer) { clearTimeout(gapTimer); gapTimer = null }
+            } else if (!gapTimer) {
+              gapTimer = setTimeout(releasePromptStream, PROMPT_GAP_FALLBACK_MS)
+            }
+          }
+        }
       })
     } catch (error) {
       if (signedOut.current) return
@@ -1823,14 +1849,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         preparingPromptRef.current = false
         setPreparingPrompt(false)
       }
-      if (promptStreamToken) {
-        const activeTokens = promptStreams.current.get(promptStreamSession)
-        const removed = activeTokens?.delete(promptStreamToken) ?? false
-        if (activeTokens && activeTokens.size === 0) promptStreams.current.delete(promptStreamSession)
-        if (removed && !hasActivePromptStream(promptStreamSession) && activeSession.current === promptStreamSession) {
-          chatStreamResume.current()
-        }
-      }
+      releasePromptStream()
       console.info('[fx0] prompt stream closed', { sessionId: targetSession, clientId, sawTurnStart })
       if (watchdog) clearInterval(watchdog)
       if (activeSession.current === targetSession) setAwaiting(false)
