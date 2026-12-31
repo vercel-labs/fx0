@@ -33,7 +33,7 @@ export const assertGenerationCredential = (host) => {
 export const gatewayFetch = () => async () => Response.json({})`)
 registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.includes('/lib/') && !context.parentURL.includes('/node_modules/')) {
-    const fake = { libfx: libfxUrl, './journal': journalUrl, './turn-credential': credentialUrl, './history': historyUrl, './gateway-session': gatewayUrl }[specifier]
+    const fake = { 'libfx/node': libfxUrl, './journal': journalUrl, './turn-credential': credentialUrl, './history': historyUrl, './gateway-session': gatewayUrl }[specifier]
     if (fake) return { url: fake, shortCircuit: true }
     if (specifier.startsWith('./') && !/\.[cm]?[jt]s$/.test(specifier)) return next(`${specifier}.ts`, context)
   }
@@ -208,7 +208,7 @@ function fixture(t, stored = { preferredModel: null, preferredEffort: null, pref
                 state.sent.push({ id, input, promptOptions, sessionOptions })
                 return {
                   accepted: state.acceptError ? Promise.reject(state.acceptError) : Promise.resolve({ messageId: promptOptions.messageId }),
-                  result: Promise.resolve({ stopReason: 'end_turn' }),
+                  get result() { throw new Error('submitPrompt must not read turn.result') },
                 }
               },
               stream: (cursor) => state.logOf(id).stream(cursor),

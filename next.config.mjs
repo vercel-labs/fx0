@@ -13,6 +13,17 @@ const nextConfig = {
   },
   // The DESIGN.md catalog is read from disk when a new chat picks one.
   outputFileTracingIncludes: { '/api/prompt': ['./lib/design-md/*.md'] },
+  // libfx runs with backend: 'native' and, on Vercel, ./durable/vercel.mjs;
+  // omit source maps, the local durability backend, and the WASM fallback from traces.
+  outputFileTracingExcludes: {
+    '/**': [
+      './node_modules/libfx/durable/*.map',
+      './node_modules/libfx/durable/local.mjs',
+      './node_modules/libfx/fx-term.wasm',
+      './node_modules/libfx/fx-core.wasm',
+      './node_modules/libfx/node-wasm.js',
+    ],
+  },
   env: {
     NEXT_PUBLIC_FX0_FREE_PROMPTS: process.env.FX0_FREE_PROMPTS === '1' ? '1' : '0',
   },

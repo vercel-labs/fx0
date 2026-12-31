@@ -82,9 +82,17 @@ export function itemsOf(line: FxStreamLine, at: number): Entry[] {
       return [{ type: 'tool_end', name: line.name || 'tool', isError: line.isError === true, content: typeof line.content === 'string' ? tail(line.content) : undefined, toolCallId: line.id, turnId: id, at }]
     case 'turn_end': {
       const failed = line.stopReason === 'error' || line.stopReason === 'unknown' || (line.stopReason === 'refused' && line.error?.message)
+      const rawUsage = line.usage as StreamItem['usage'] | undefined
+      // Only project the token counts rendered in the UI; omit cacheReadTokens / cacheWriteTokens
+      // so shared-key trial prompts do not expose a cross-guest prompt-cache existence oracle.
+      const usage: StreamItem['usage'] = rawUsage ? {
+        ...(rawUsage.inputTokens != null ? { inputTokens: rawUsage.inputTokens } : {}),
+        ...(rawUsage.outputTokens != null ? { outputTokens: rawUsage.outputTokens } : {}),
+        ...(rawUsage.reasoningTokens != null ? { reasoningTokens: rawUsage.reasoningTokens } : {}),
+      } : undefined
       return [failed
         ? { type: 'error', id, turnId: id, text: line.error?.message || 'This message did not finish. Resend to retry.', at }
-        : { type: 'done', id, turnId: id, stopReason: line.stopReason, usage: line.usage as StreamItem['usage'], at }]
+        : { type: 'done', id, turnId: id, stopReason: line.stopReason, usage, at }]
     }
     default:
       return []
