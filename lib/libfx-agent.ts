@@ -77,23 +77,36 @@ function skipWs(bytes: Buffer, i: number): number {
 }
 
 function hasBackslash(bytes: Buffer, start: number, end: number): boolean {
-  const index = bytes.indexOf(0x5c, start)
-  return index >= 0 && index < end
+  for (let i = start; i < end; i++) if (bytes[i] === 0x5c) return true
+  return false
 }
 
 function matchesToken(bytes: Buffer, start: number, end: number, token: Buffer): boolean {
   return end - start === token.length && bytes.compare(token, 0, token.length, start, end) === 0
 }
 
+function isHex(byte: number): boolean {
+  return (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66)
+}
+
 function skipJsonString(bytes: Buffer, start: number): number {
   let i = start + 1
   while (i < bytes.length) {
-    const quote = bytes.indexOf(0x22, i)
-    if (quote < 0) return -1
-    let slashes = 0
-    for (let j = quote - 1; j > start && bytes[j] === 0x5c; j--) slashes++
-    if ((slashes & 1) === 0) return quote + 1
-    i = quote + 1
+    const ch = bytes[i]
+    if (ch === 0x22) return i + 1
+    if (ch < 0x20) return -1
+    if (ch === 0x5c) {
+      i++
+      if (i >= bytes.length) return -1
+      const esc = bytes[i]
+      if (esc === 0x75) {
+        if (i + 4 >= bytes.length || !isHex(bytes[i + 1]) || !isHex(bytes[i + 2]) || !isHex(bytes[i + 3]) || !isHex(bytes[i + 4])) return -1
+        i += 5
+        continue
+      }
+      if (esc !== 0x22 && esc !== 0x5c && esc !== 0x2f && esc !== 0x62 && esc !== 0x66 && esc !== 0x6e && esc !== 0x72 && esc !== 0x74) return -1
+    }
+    i++
   }
   return -1
 }
@@ -293,10 +306,16 @@ function scanCompactPrompt(bytes: Buffer): { steps: number; promptStart: number;
 }
 
 function bodyBytes(body: unknown): Buffer | null {
-  if (Buffer.isBuffer(body)) return body
-  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
-  if (body instanceof ArrayBuffer) return Buffer.from(body)
-  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  try {
+    if (ArrayBuffer.isView(body)) {
+      if (typeof SharedArrayBuffer !== 'undefined' && body.buffer instanceof SharedArrayBuffer) {
+        return Buffer.from(new Uint8Array(body.buffer, body.byteOffset, body.byteLength))
+      }
+      return Buffer.isBuffer(body) ? body : Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+    }
+    if (body instanceof ArrayBuffer) return Buffer.from(body)
+    if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  } catch { /* detached ArrayBuffer */ }
   return null
 }
 

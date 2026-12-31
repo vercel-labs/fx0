@@ -6,7 +6,7 @@ import { readDesignArtifact } from '../../../lib/journal'
 import { readGeneration } from '../../../lib/history'
 import { withSessionRoute } from '../../../lib/route-auth'
 
-export const maxDuration = 800
+export const maxDuration = 30
 
 const MAX_EXPORT_IMAGE_CHARS = 20 * 1024 * 1024
 

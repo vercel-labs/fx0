@@ -4,7 +4,7 @@ import { listGatewayTeams, type GatewayTeam } from '../../../lib/auth'
 import { withUserRoute } from '../../../lib/route-auth'
 import { teamCookie } from '../../../lib/secure-session'
 
-export const maxDuration = 800
+export const maxDuration = 30
 
 // Probing costs one Gateway request per team, so the list is cached briefly per
 // grant. Keys never cross users or rotated tokens.

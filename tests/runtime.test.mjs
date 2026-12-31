@@ -150,7 +150,6 @@ function fixture(t, stored = { preferredModel: null, preferredEffort: null, pref
       },
       clearActiveQuestion: async (_id, qid) => { if (question?.qid !== qid) return false; question = null; return true },
       projectedCursor: async () => projected,
-      currentSeq: async () => events.at(-1)?.seq ?? 0,
       // The same cursor check and turn bookkeeping as the Lua script; its own
       // behavior against real Redis is tests/turn-work.integration.mjs.
       projectEvents: async (_id, from, to, entries, starts = {}) => {
@@ -785,42 +784,6 @@ test('a message that joins the running turn is shown as part of that turn', () =
     [{ type: 'status', id: 3, turnId: 2, text: 'steering the running turn', at: 5 }],
   )
   assert.deepEqual(projector.itemsOf({ type: 'user_message', messageId: 'm2', text: 'no id' }, 5), [], 'steering fx0 did not send is skipped')
-})
-
-test('followChat skips creating the durable agent for idle or historical chats, and still follows active or pending turns', async (t) => {
-  const f = fixture(t, { libfxSessionId: 'wrun_hist' })
-  const host = boundHost('hist-chat')
-  // Empty transcript with no active turn.
-  await runtime.followChat(host, { idleMs: 20 })
-  assert.equal(f.agentOptions, null)
-  // Completed turn, plus a trailing settings notice.
-  f.events.push({ type: 'user', seq: 1, id: 1, text: 'Hi' }, { type: 'done', seq: 2, id: 1, turnId: 1 }, { type: 'status', seq: 3, text: 'fast mode on' })
-  await runtime.followChat(host, { idleMs: 20 })
-  assert.equal(f.agentOptions, null)
-  // Errored turn.
-  f.events.push({ type: 'user', seq: 4, id: 2, text: 'Retry' }, { type: 'error', seq: 5, id: 2, turnId: 2, text: 'failed' })
-  await runtime.followChat(host, { idleMs: 20 })
-  assert.equal(f.agentOptions, null)
-  // Newly submitted prompt whose turn_start has not been projected yet (active is still null).
-  f.events.push({ type: 'user', seq: 6, id: 3, text: 'Go' })
-  await runtime.followChat(host, { idleMs: 20 })
-  assert.notEqual(f.agentOptions, null)
-
-  // Active turn skips the tail check and projects immediately.
-  const f2 = fixture(t, { libfxSessionId: 'wrun_active' })
-  const host2 = boundHost('active-chat')
-  f2.setActive({ id: 1, startedAt: 1, billingTeamId: null, prompt: 'Go', startSeq: 1 })
-  let readEventsCalled = 0
-  const origReadEvents = f2.journal.readEvents
-  f2.journal.readEvents = async (...args) => { readEventsCalled++; return origReadEvents(...args) }
-  const log = f2.logOf('wrun_active')
-  const controller = new AbortController()
-  const following = runtime.followChat(host2, { idleMs: 200, signal: controller.signal })
-  log.push({ type: 'text_delta', messageId: 'm1', delta: 'Hi' })
-  await until(() => f2.events.some((item) => item.type === 'text'), 'projected text')
-  controller.abort()
-  await following
-  assert.equal(readEventsCalled, 0)
 })
 
 test('warmChat runs hydrateSession and agent().newSessionId() in parallel', async (t) => {

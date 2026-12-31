@@ -26,7 +26,6 @@ test('the capture runtime shares the prompt route\'s function configuration', as
 
 const PROMPT_POOL_ROUTES = [
   'answer',
-  'artifact',
   'artifact-frame',
   'artifact-image',
   'cancel',
@@ -36,17 +35,24 @@ const PROMPT_POOL_ROUTES = [
   'debug',
   'events',
   'model',
-  'models',
   'session',
   'sessions',
-  'teams',
   'warm',
 ]
 
-test('dynamic API routes share the prompt route\'s Fluid function pool (maxDuration = 800)', async () => {
+const ISOLATED_ROUTES = [
+  'artifact',
+  'models',
+  'teams',
+]
+
+test('lightweight authenticated API routes share the prompt route\'s Fluid function pool (maxDuration = 800)', async () => {
   const expected = await maxDuration('prompt')
   assert.equal(expected, 800)
   for (const route of PROMPT_POOL_ROUTES) {
     assert.equal(await maxDuration(route), expected, `${route} shares prompt maxDuration`)
+  }
+  for (const route of ISOLATED_ROUTES) {
+    assert.notEqual(await maxDuration(route), expected, `${route} stays isolated from prompt maxDuration`)
   }
 })

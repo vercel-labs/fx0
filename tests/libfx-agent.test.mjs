@@ -377,3 +377,22 @@ test('chatFetch scans compact prompt buffers without JSON.parse/JSON.stringify a
   assert.equal(turnSteps.get('chat-a:901').size, 3)
   assert.ok(turnSteps.get('chat-a:901').has(modelStepName('parent', { prompt: [{ role: 'user' }] })))
 })
+
+test('chatFetch falls back to unread step names on raw control bytes, invalid escapes, and detached ArrayBuffers', async (t) => {
+  stored.set('chat-a', credential('token-a'))
+  t.after(() => turnSteps.clear())
+  agentOptions.hooks?.onEvent({ type: 'journal.restore', sessionId: 'wrun_a', data: { resumable: true, openTurnId: 'm902' } })
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}', { headers: { 'content-type': 'application/json' } }))
+  const controlByte = Buffer.from('{"prompt":[{"role":"user","content":"a\x00b"}]}')
+  const invalidEscape = Buffer.from('{"prompt":[{"role":"user","content":"a\\xb"}]}')
+  const detached = new Uint8Array(Buffer.from('{"prompt":[]}')).buffer
+  detached.transfer()
+  assert.equal(detached.detached, true)
+  for (const body of [controlByte, invalidEscape, detached]) {
+    const res = await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body })
+    assert.equal(res.status, 200)
+  }
+  const recorded = [...turnSteps.get('chat-a:902')]
+  assert.equal(recorded.length, 3)
+  assert.ok(recorded.every((name) => name.startsWith('parent:unread:')))
+})

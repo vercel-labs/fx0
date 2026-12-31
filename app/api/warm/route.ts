@@ -1,4 +1,4 @@
-import { log, renewTurnCredential, warmChat } from '../../../lib/agent'
+import { log, warmChat } from '../../../lib/agent'
 import { withSessionRoute } from '../../../lib/route-auth'
 
 // The same maxDuration as /api/prompt, so Vercel bundles both routes into one function
@@ -11,7 +11,7 @@ export const maxDuration = 800
 // effort: failures stay quiet.
 export const POST = withSessionRoute(async (_request, { host }) => {
   try {
-    await Promise.all([warmChat(host), renewTurnCredential(host).catch(() => {})])
+    await warmChat(host)
   } catch {
     log(host.id, 'warm:skipped', {})
   }
