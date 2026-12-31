@@ -479,6 +479,20 @@ test('a photo reaches the waiting call; one the route refuses still answers it, 
     assert.equal((await upload(files, undefined, length)).status, status)
     assert.deepEqual(s.captureAnswer, { kind: 'failed', reason }, `a ${status} answers the call`)
   }
+  // Valid raster bytes labeled as text/html (or mismatched raster type) are rejected (fx0/3).
+  for (const spoofedType of ['text/html', 'image/svg+xml', 'image/webp', '']) {
+    s.captureAnswer = null
+    const form = new FormData()
+    form.append('image', new Blob([PNG], { type: spoofedType }))
+    const encoded = new Response(form)
+    const body = await encoded.arrayBuffer()
+    const res = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&cid=${'2'.repeat(8)}-2222-2222-2222-${'2'.repeat(12)}`, {
+      method: 'POST', body,
+      headers: { origin: process.env.APP_URL, 'content-type': encoded.headers.get('content-type'), 'content-length': String(body.byteLength) },
+    }))
+    assert.equal(res.status, 415, `expected 415 for spoofed type ${JSON.stringify(spoofedType)}`)
+    assert.deepEqual(s.captureAnswer, { kind: 'failed', reason: 'refused' })
+  }
 })
 
 test('a capture for an unknown or foreign chat is refused before its body or Redis', async () => {

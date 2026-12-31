@@ -1,7 +1,7 @@
 import { FAST_HTML_TO_IMAGE } from '../../../lib/vendor/fast-html-to-image'
 import { FAST_HTML_TO_IMAGE_VERSION } from '../../../lib/vendor/fast-html-to-image-version'
 
-export const maxDuration = 30
+export const maxDuration = 800
 
 // Serves the vendored fast-html-to-image IIFE on demand so /api/artifact-frame
 // does not inline ~100 KB into every preview HTML response.

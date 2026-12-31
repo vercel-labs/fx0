@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
+  CAPTURE_BAILOUT,
   CAPTURE_FAILURES,
   CAPTURE_PAINT_MS,
   CAPTURE_REPLY,
@@ -11,6 +12,7 @@ import {
   CAPTURE_VIEWPORT,
   MAX_CAPTURE_BYTES,
   MAX_CAPTURE_TILES,
+  isCaptureMimeType,
   type CaptureFailure,
   type CaptureReply,
   type FrameTiming,
@@ -94,7 +96,12 @@ export async function captureFrame(target: Window, cid: string, full = false, si
       if (event.origin !== window.location.origin || event.source !== target) return
       if (event.data?.type !== CAPTURE_REPLY || event.data.cid !== cid) return
       const blobs: unknown = event.data.blobs
-      if (Array.isArray(blobs) && blobs.every((blob) => blob instanceof Blob)) done(event.data as CaptureReply)
+      if (!Array.isArray(blobs) || !blobs.every((blob) => blob instanceof Blob)) return
+      if (blobs.some((blob) => !isCaptureMimeType(blob.type))) {
+        done({ type: CAPTURE_REPLY, cid, blobs: [], error: 'refused' })
+        return
+      }
+      done(event.data as CaptureReply)
     }
     const timer = setTimeout(() => done(null), CAPTURE_TAB_MS)
     window.addEventListener('message', onMessage)
@@ -179,7 +186,7 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
   for (const blob of reply.blobs) form.append('image', blob)
   const sentAt = Date.now()
   // The frame's timing comes from the design's own document: kept only as plain numbers.
-  const { fontsMs, libraryMs, encodeMs, phases: rawPhases } = reply.timing ?? {}
+  const { fontsMs, libraryMs, encodeMs, phases: rawPhases, bailout: rawBailout } = reply.timing ?? {}
   let phases: Record<string, number> | undefined
   if (rawPhases && typeof rawPhases === 'object' && !Array.isArray(rawPhases)) {
     const clean: Record<string, number> = {}
@@ -193,8 +200,9 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
     }
     if (count > 0) phases = clean
   }
+  const bailout = typeof rawBailout === 'string' && CAPTURE_BAILOUT.test(rawBailout) ? rawBailout : undefined
   const frame = [fontsMs, libraryMs, encodeMs].every(Number.isFinite)
-    ? { fontsMs, libraryMs, encodeMs, ...(phases ? { phases } : {}) } as FrameTiming
+    ? { fontsMs, libraryMs, encodeMs, ...(phases ? { phases } : {}), ...(bailout ? { bailout } : {}) } as FrameTiming
     : null
   const timing = {
     path: source.path, receivedAt: request.receivedAt, sentAt,
@@ -206,33 +214,99 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
   if (accepted) request.onAccepted?.(reply.blobs)
 }
 
-// Persistent warm hidden iframe: stays mounted across consecutive requests for the same
-// session/revision so changing width (e.g. 1440 -> 390) resizes and captures without
-// reloading /api/artifact-frame. Kept inside the viewport (opacity 0, -z-10) because
+const artifactFrameUrl = (sessionId: string, revision: number) =>
+  `/api/artifact-frame?session=${encodeURIComponent(sessionId)}&v=${revision}`
+
+let snapshotSeq = 0
+
+/** Requests the already-prepared HTML of `revision` from a same-origin preview wrapper. */
+export function requestPreviewSnapshot(
+  target: Window,
+  sessionId: string,
+  revision: number,
+  timeoutMs = 80,
+): Promise<{ sourceHtml: string; renderHtml: string } | null> {
+  return new Promise((resolve) => {
+    const requestId = `snap-${++snapshotSeq}-${Date.now()}`
+    let settled = false
+    const done = (result: { sourceHtml: string; renderHtml: string } | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      window.removeEventListener('message', onMessage)
+      resolve(result)
+    }
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin || event.source !== target) return
+      const data = event.data
+      if (
+        data?.type !== 'fx0-preview-snapshot-reply' ||
+        data.protocol !== PREVIEW_PROTOCOL ||
+        data.requestId !== requestId ||
+        data.sessionId !== sessionId ||
+        data.revision !== revision ||
+        typeof data.sourceHtml !== 'string' ||
+        typeof data.renderHtml !== 'string'
+      ) return
+      done({ sourceHtml: data.sourceHtml, renderHtml: data.renderHtml })
+    }
+    const timer = setTimeout(() => done(null), timeoutMs)
+    window.addEventListener('message', onMessage)
+    try {
+      target.postMessage({ type: 'fx0-preview-snapshot', protocol: PREVIEW_PROTOCOL, requestId, revision }, window.location.origin)
+    } catch {
+      done(null)
+    }
+  })
+}
+
+// Persistent warm hidden iframe: stays mounted across consecutive requests (including
+// brief null gaps between queued widths like 1440 -> 390) and across revisions of the
+// same session. When PreviewPane already painted the asked revision, its prepared HTML is
+// pushed into the warm wrapper via fx0-preview-replace so DesignCapture skips a duplicate
+// /api/artifact-frame round trip. Kept inside the viewport (opacity 0, -z-10) because
 // Chrome stops rendering off-viewport cross-origin frames.
 export default function DesignCapture({
   request,
+  warmTarget,
+  getPreviewFrame,
   accessAllowed = true,
   onDone,
 }: {
-  request: CaptureRequest
+  request: CaptureRequest | null
+  warmTarget?: { sessionId: string; revision: number } | null
+  getPreviewFrame?: (sessionId: string, revision: number) => Window | null
   accessAllowed?: boolean
   onDone: (cid: string) => void
 }) {
   const frame = useRef<HTMLIFrameElement>(null)
-  const latest = useRef({ request, onDone })
-  latest.current = { request, onDone }
-  const { cid, sessionId, revision } = request
-  const src = `/api/artifact-frame?session=${encodeURIComponent(sessionId)}&v=${revision}`
-  const paintedSrcRef = useRef<string | null>(null)
-
-  useEffect(() => {
-    if (paintedSrcRef.current !== src) paintedSrcRef.current = null
-  }, [src])
+  const latest = useRef({ request, onDone, getPreviewFrame })
+  latest.current = { request, onDone, getPreviewFrame }
+  const cid = request?.cid ?? null
+  const sessionId = request?.sessionId ?? null
+  const revision = request?.revision ?? null
+  const lastWidthRef = useRef<number | undefined>(request?.width)
+  if (request) lastWidthRef.current = request.width
+  const initialSrc = sessionId && revision != null
+    ? artifactFrameUrl(sessionId, revision)
+    : warmTarget
+      ? artifactFrameUrl(warmTarget.sessionId, warmTarget.revision)
+      : ''
+  const [iframeSrc, setIframeSrc] = useState(initialSrc)
+  const iframeSrcRef = useRef(iframeSrc)
+  iframeSrcRef.current = iframeSrc
+  const wrapperSessionRef = useRef<string | null>(null)
+  const paintedRef = useRef<{ sessionId: string; revision: number } | null>(null)
 
   useLayoutEffect(() => {
+    if (!cid || !sessionId || revision == null) return
+    const activeRequest = latest.current.request
+    if (!activeRequest || activeRequest.cid !== cid) return
+    // Ensure the capture runtime is already downloading while the frame paints.
+    void loadCaptureRuntime()
     if (!accessAllowed) {
-      void reportCaptureFailure(latest.current.request, 'not-painted').finally(() => latest.current.onDone(cid))
+      latest.current.onDone(cid)
+      void reportCaptureFailure(activeRequest, 'not-painted')
       return
     }
     let started = false
@@ -246,31 +320,39 @@ export default function DesignCapture({
       started = true
       clearTimeout(timer)
       const askedAt = Date.now()
-      void captureFrame(target, cid, latest.current.request.full, controller.signal)
+      void captureFrame(target, cid, activeRequest.full, controller.signal)
         .then((reply) => {
           if (disposed) return
-          return sendCapture(latest.current.request, reply, { path: 'hidden', askedAt })
+          // Release the queue immediately once pixels are captured so consecutive widths
+          // (e.g. 1440 -> 390) resize and capture in parallel with the HTTP upload.
+          latest.current.onDone(cid)
+          void sendCapture(activeRequest, reply, { path: 'hidden', askedAt })
         })
-        .finally(() => {
-          if (!disposed) latest.current.onDone(cid)
+        .catch(() => {
+          if (disposed) return
+          latest.current.onDone(cid)
+          void reportCaptureFailure(activeRequest, 'capture-failed')
         })
     }
     const fail = (reason: CaptureFailure) => {
       if (started || disposed) return
       started = true
       clearTimeout(timer)
-      void reportCaptureFailure(latest.current.request, reason).finally(() => {
-        if (!disposed) latest.current.onDone(cid)
-      })
+      latest.current.onDone(cid)
+      void reportCaptureFailure(activeRequest, reason)
     }
     const onMessage = (event: MessageEvent) => {
       const target = frame.current?.contentWindow
       if (started || !target || event.source !== target || event.origin !== window.location.origin) return
       if (event.data?.type === 'fx0-artifact-painted') {
-        paintedSrcRef.current = src
-        runCapture(target)
+        const paintedRev = typeof event.data.revision === 'number' ? event.data.revision : revision
+        if (event.data.sessionId && event.data.sessionId !== sessionId) return
+        wrapperSessionRef.current = sessionId
+        paintedRef.current = { sessionId, revision: paintedRev }
+        if (paintedRev === revision) runCapture(target)
       } else if (event.data?.type === 'fx0-preview-error' && event.data?.protocol === PREVIEW_PROTOCOL) {
-        paintedSrcRef.current = null
+        paintedRef.current = null
+        wrapperSessionRef.current = null
         fail('not-painted')
       }
     }
@@ -287,19 +369,60 @@ export default function DesignCapture({
     }
     window.addEventListener('message', onMessage)
     window.addEventListener('blur', onBlur)
+    const targetUrl = artifactFrameUrl(sessionId, revision)
+    const navigateToTarget = () => {
+      if (disposed || started) return
+      if (iframeSrcRef.current !== targetUrl) {
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        iframeSrcRef.current = targetUrl
+        setIframeSrc(targetUrl)
+      } else if (paintedRef.current && paintedRef.current.revision !== revision) {
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        try { frame.current?.contentWindow?.location.reload() } catch { /* ignore */ }
+      }
+    }
     const target = frame.current?.contentWindow
-    if (target) {
-      if (paintedSrcRef.current === src) {
-        // Reuse the already-painted iframe after waiting two frames for any width resize.
-        raf1 = requestAnimationFrame(() => {
-          raf2 = requestAnimationFrame(() => {
-            const currentTarget = frame.current?.contentWindow
-            if (currentTarget) runCapture(currentTarget)
-          })
+    if (target && paintedRef.current?.sessionId === sessionId && paintedRef.current.revision === revision) {
+      // Reuse the already-painted iframe after waiting two frames for any width resize.
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          const currentTarget = frame.current?.contentWindow
+          if (currentTarget) runCapture(currentTarget)
+        })
+      })
+    } else if (target && wrapperSessionRef.current === sessionId) {
+      // Warm wrapper is loaded for this session on an earlier revision: try cloning the
+      // prepared HTML straight from PreviewPane to avoid a duplicate /api/artifact-frame fetch.
+      const previewWin = latest.current.getPreviewFrame?.(sessionId, revision) ?? null
+      if (previewWin && previewWin !== target) {
+        void requestPreviewSnapshot(previewWin, sessionId, revision).then((snapshot) => {
+          if (disposed || started) return
+          const currentTarget = frame.current?.contentWindow
+          if (snapshot && currentTarget) {
+            paintedRef.current = null
+            try {
+              currentTarget.postMessage({
+                type: 'fx0-preview-replace',
+                protocol: PREVIEW_PROTOCOL,
+                sessionId,
+                revision,
+                sourceHtml: snapshot.sourceHtml,
+                renderHtml: snapshot.renderHtml,
+              }, window.location.origin)
+              return
+            } catch { /* fall through to navigate */ }
+          }
+          navigateToTarget()
         })
       } else {
-        try { target.postMessage({ type: 'fx0-preview-status', protocol: PREVIEW_PROTOCOL }, window.location.origin) } catch { /* ignore */ }
+        navigateToTarget()
       }
+    } else if (iframeSrcRef.current !== targetUrl) {
+      navigateToTarget()
+    } else if (target) {
+      try { target.postMessage({ type: 'fx0-preview-status', protocol: PREVIEW_PROTOCOL }, window.location.origin) } catch { /* ignore */ }
     }
     return () => {
       disposed = true
@@ -311,17 +434,18 @@ export default function DesignCapture({
       window.removeEventListener('message', onMessage)
       window.removeEventListener('blur', onBlur)
     }
-  }, [cid, src, accessAllowed])
+  }, [cid, sessionId, revision, accessAllowed])
 
+  if (!iframeSrc) return null
   return (
     <div aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden opacity-0">
       <iframe
         ref={frame}
-        src={src}
+        src={iframeSrc}
         referrerPolicy="no-referrer"
         tabIndex={-1}
         title="Design screenshot"
-        style={{ ...CAPTURE_VIEWPORT, ...(request.width ? { width: request.width } : {}), border: 0 }}
+        style={{ ...CAPTURE_VIEWPORT, ...(lastWidthRef.current ? { width: lastWidthRef.current } : {}), border: 0 }}
       />
     </div>
   )
