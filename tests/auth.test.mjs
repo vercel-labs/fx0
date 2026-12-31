@@ -1500,3 +1500,69 @@ test('API auth leaves the readable signed-in hint to login, logout and account b
   assert.equal(hint(await requestSession(visitor)), undefined)
   assert.equal(hint(await requestSession(await requestWithSession('/api/sessions', session({ expiresAt: Date.now() + 3600_000 })))), undefined)
 })
+
+test('skipRefresh skips proactive refresh while enforcing revocation, expiry, and pending publication', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const revoked = revocations(t)
+  const calls = mockRefreshNetwork(t, () => Response.json(tokenResponse()))
+  const run = async (data, opts) => {
+    let seen
+    const response = await withRequestSession((_req, current) => { seen = current; return new Response(null) }, opts)(
+      await requestWithSession('/api/artifact-image?session=x', data))
+    return { response, seen }
+  }
+
+  // Inside the 15-min proactive window but past the 1 s buffer: no refresh, no Set-Cookie.
+  const freshish = session({ expiresAt: Date.now() + 5 * 60_000, refreshToken: 'skip-proactive' })
+  const skipped = await run(freshish, { skipRefresh: true })
+  assert.equal(skipped.response.status, 200)
+  assert.equal(calls(), 0)
+  assert.equal(skipped.response.headers.get('set-cookie'), null)
+  assert.equal(skipped.seen.accessToken, freshish.accessToken)
+  assert.deepEqual(revoked.checks, [freshish.loginId])
+
+  const justOutside = session({ expiresAt: Date.now() + 1_001, refreshToken: 'skip-outside-buffer' })
+  assert.equal((await run(justOutside, { skipRefresh: true })).response.status, 200)
+  assert.equal(calls(), 0)
+
+  // Revoked grant is still rejected and cleared even with skipRefresh.
+  revoked.ids.add(freshish.loginId)
+  const denied = await run(freshish, { skipRefresh: true })
+  assert.equal(calls(), 0)
+  assert.deepEqual(denied.seen, {})
+  assert.ok(denied.response.headers.getSetCookie().some((value) => value.startsWith(`${secure.grantCookieName(freshish.loginId)}=`) && value.includes('Max-Age=0')))
+  revoked.ids.clear()
+
+  // Within the 1 s expiry buffer refreshes instead of risking a boundary 503.
+  const nearExpiry = session({ loginId: 'b'.repeat(32), expiresAt: Date.now() + 1_000, refreshToken: 'skip-near-expiry' })
+  const buffered = await run(nearExpiry, { skipRefresh: true })
+  assert.equal(buffered.response.status, 200)
+  assert.equal(calls(), 1)
+  assert.equal(buffered.seen.accessToken, 'rotated-access')
+
+  // Already-expired grant still refreshes instead of returning 503.
+  const expired = session({ expiresAt: Date.now() - 1000, refreshToken: 'skip-expired' })
+  const renewed = await run(expired, { skipRefresh: true })
+  assert.equal(renewed.response.status, 200)
+  assert.equal(calls(), 2)
+  assert.equal(renewed.seen.accessToken, 'rotated-access')
+})
+
+test('withRequestSession applies fx0_team choice for the matching login without re-unsealing the grant', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('fresh grant makes no network call'))
+  const data = session({ expiresAt: Date.now() + 3600_000 })
+  const grant = await secure.sealSessionCookie(data)
+  const ownChoice = await secure.teamCookie(data.loginId, { teamId: 'team_picked', teamSlug: 'picked' })
+  const otherChoice = await secure.teamCookie('f'.repeat(32), { teamId: 'team_other', teamSlug: 'other' })
+  const read = async (choice) => {
+    let seen
+    await withRequestSession((_req, current) => { seen = current; return new Response(null) })(
+      new NextRequest('https://fx0.example/api/sessions', {
+        headers: { cookie: `${protocol.SESSION_COOKIE_NAME}=${data.loginId}; ${grant.cookieName}=${grant.value}${choice ? `; ${choice.cookieName}=${choice.value}` : ''}` },
+      }))
+    return seen
+  }
+  assert.equal((await read(ownChoice)).teamId, 'team_picked')
+  assert.equal((await read(otherChoice)).teamId, 'team_granted')
+  assert.equal((await read(null)).teamId, 'team_granted')
+})

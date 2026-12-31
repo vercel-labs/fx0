@@ -8,13 +8,24 @@ import { NextRequest } from 'next/server.js'
 // Inject only the parent-owned persistence contract, not OAuth/session code.
 // Callback tests cannot need Neon credentials or write real accounts.
 const writes = []
+const claims = []
+const forgottenGuests = []
 globalThis.__authCallbackAccountWrites = writes
+globalThis.__authCallbackGuestClaims = claims
+globalThis.__authCallbackForgottenGuests = forgottenGuests
+globalThis.__authCallbackFailClaim = false
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@/lib/turn-credential' && context.parentURL?.endsWith('/api/auth/signout/route.ts')) return { url: 'data:text/javascript,export async function revokeLoginCredentials() {}', shortCircuit: true }
     // No login is signed out here; tests/auth.test.mjs covers revoked grants.
     if (specifier === './turn-credential.ts' && /\/lib\/(auth|request-session)\.ts$/.test(context.parentURL ?? '')) {
       return { url: 'data:text/javascript,export async function loginRevoked() { return false }', shortCircuit: true }
+    }
+    if (specifier === './journal.ts' && context.parentURL?.endsWith('/lib/trial.ts')) {
+      return { url: 'data:text/javascript,export const prefixed = k => k; export const redis = () => { throw new Error("unexpected redis") }', shortCircuit: true }
+    }
+    if (specifier === '@/lib/route-auth' && context.parentURL?.endsWith('/api/auth/callback/route.ts')) {
+      return { url: 'data:text/javascript,export function forgetGuestOwner(id) { globalThis.__authCallbackForgottenGuests.push(id) }', shortCircuit: true }
     }
     if (specifier === '@/lib/accounts' && context.parentURL.endsWith('/api/auth/callback/route.ts')) {
       return { url: 'auth-test:account-boundary', shortCircuit: true }
@@ -32,6 +43,10 @@ registerHooks({
     if (url === 'auth-test:account-boundary') return { format: 'module', shortCircuit: true, source: `
       export { AuthError } from ${JSON.stringify(new URL('../lib/accounts.ts', import.meta.url).href)};
       export async function upsertAccount(user) { globalThis.__authCallbackAccountWrites.push(user); }
+      export async function claimGuestSessions(guestId, userId) {
+        if (globalThis.__authCallbackFailClaim) throw new Error('synthetic claim failure');
+        globalThis.__authCallbackGuestClaims.push([guestId, userId]);
+      }
     ` }
     return next(url, context)
   },
@@ -121,7 +136,7 @@ async function identityToken(nonce = 'test-nonce') {
     .setAudience(process.env.VERCEL_OAUTH_CLIENT_ID).setExpirationTime('5m').sign(pair.privateKey)
 }
 
-function mockOAuth(t, token, refresh) {
+function mockOAuth(t, token, refresh, extraTokens = {}) {
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (String(url).startsWith('https://callback-redis.example')) return redisResponse(options)
     if (String(url) === 'https://vercel.com/.well-known/jwks') return Response.json({ keys: [jwk] })
@@ -134,7 +149,7 @@ function mockOAuth(t, token, refresh) {
       assert.equal(options.body.get('redirect_uri'), 'https://fx0.example/api/auth/callback')
       assert.equal(options.body.get('code_verifier'), 'x'.repeat(43))
       assert.equal(options.body.get('grant_type'), 'authorization_code')
-      return Response.json({ access_token: 'callback-access', refresh_token: 'callback-refresh', expires_in: 3600, id_token: token })
+      return Response.json({ access_token: 'callback-access', refresh_token: 'callback-refresh', expires_in: 3600, id_token: token, ...extraTokens })
     }
     assert.equal(options.headers.Authorization, 'Bearer callback-access')
     if (String(url).startsWith('https://api.vercel.com/v2/teams')) return Response.json({ teams: [{ id: 'team_callback', slug: 'callback-team' }] })
@@ -345,6 +360,59 @@ for (const terminal of [false, true]) {
     assert.equal(exchanges, 1)
   })
 }
+
+test('same-origin callback claims guest chats and clears fx0_guest; failures preserve it', async (t) => {
+  const { newGuestSession, sealGuestSession, GUEST_COOKIE } = await import('../lib/trial.ts')
+  const guest = newGuestSession()
+  const sealed = await sealGuestSession(guest)
+  const cookieHeader = `${GUEST_COOKIE}=${sealed}`
+  mockOAuth(t, await identityToken())
+
+  // Same-origin success claims, invalidates cached guest owner, and clears fx0_guest.
+  claims.length = 0; forgottenGuests.length = 0; globalThis.__authCallbackFailClaim = false
+  const ok = await GET(await callbackRequest(undefined, undefined, cookieHeader, process.env.APP_URL))
+  assert.equal(ok.headers.get('location'), 'https://fx0.example/')
+  assert.deepEqual(claims, [[guest.userId, 'signature-verified-sub']])
+  assert.ok(forgottenGuests.includes(guest.userId))
+  const clearedGuest = ok.headers.getSetCookie().find((value) => value.startsWith(`${GUEST_COOKIE}=`))
+  assert.ok(clearedGuest && clearedGuest.includes('Max-Age=0') && clearedGuest.includes('Path=/'))
+  assert.ok(ok.headers.getSetCookie().some((value) => value.startsWith(`${secure.SESSION_COOKIE_NAME}=`)))
+
+  // Claim failure still completes sign-in and keeps fx0_guest so SSR/chat routes retry.
+  claims.length = 0; forgottenGuests.length = 0; globalThis.__authCallbackFailClaim = true
+  t.after(() => { globalThis.__authCallbackFailClaim = false })
+  const failedClaim = await GET(await callbackRequest(undefined, undefined, cookieHeader, process.env.APP_URL))
+  assert.equal(failedClaim.headers.get('location'), 'https://fx0.example/')
+  assert.equal(failedClaim.headers.getSetCookie().some((value) => value.startsWith(`${GUEST_COOKIE}=`)), false)
+
+  // Failed OAuth callback and untrusted-origin callback never claim or clear fx0_guest.
+  globalThis.__authCallbackFailClaim = false
+  const badState = await GET(await callbackRequest('?code=test-code&state=wrong', undefined, cookieHeader, process.env.APP_URL))
+  assert.equal(badState.headers.get('location'), 'https://fx0.example/login?error=signin_failed')
+  assert.equal(badState.headers.getSetCookie().some((value) => value.startsWith(`${GUEST_COOKIE}=`)), false)
+  assert.deepEqual(claims, [])
+
+  const untrusted = await GET(await callbackRequest(undefined, undefined, cookieHeader, 'https://untrusted-host.example'))
+  assert.equal(untrusted.headers.get('location'), 'https://fx0.example/')
+  assert.equal(untrusted.headers.getSetCookie().some((value) => value.startsWith(`${GUEST_COOKIE}=`)), false)
+  assert.deepEqual(claims, [])
+})
+
+test('callback preserves fx0_guest and skips claiming when sealSessionCookie throws', async (t) => {
+  const { newGuestSession, sealGuestSession, GUEST_COOKIE } = await import('../lib/trial.ts')
+  const guest = newGuestSession()
+  const cookieHeader = `${GUEST_COOKIE}=${await sealGuestSession(guest)}`
+  claims.length = 0; forgottenGuests.length = 0
+  // Oversized refresh token trips the real 4096-byte cookie limit in sealSessionCookie.
+  mockOAuth(t, await identityToken(), undefined, { refresh_token: 'r'.repeat(4000) })
+  const response = await GET(await callbackRequest(undefined, undefined, cookieHeader, process.env.APP_URL))
+  assert.equal(response.headers.get('location'), 'https://fx0.example/login?error=signin_failed')
+  assertFlowCleared(response)
+  assert.equal(response.headers.getSetCookie().some((value) => value.startsWith(`${GUEST_COOKIE}=`)), false)
+  assert.equal(response.headers.getSetCookie().some((value) => value.startsWith(`${secure.SESSION_COOKIE_NAME}=`)), false)
+  assert.deepEqual(claims, [])
+  assert.deepEqual(forgottenGuests, [])
+})
 
 test('configuration error clears flow and lands on the login page without reflecting untrusted callback origin', async () => {
   const saved = process.env.APP_URL

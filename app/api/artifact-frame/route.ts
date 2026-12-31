@@ -145,7 +145,7 @@ const serveFrame = withSessionRoute(async (request, { id: sessionId, user }) => 
       'x-content-type-options': 'nosniff',
     },
   })
-})
+}, { skipRefresh: true })
 
 export async function GET(request: Request): Promise<Response> {
   return reportFrameError(request, await serveFrame(request))

@@ -19,6 +19,7 @@ import {
 import Brand from './brand'
 import AccountMenu, { type AccountUser } from './account-menu'
 import { AUTH_REQUIRED_EVENT, AuthRouteError, fetchUi, readEventStream, signOutAccount } from './auth-ui'
+import { ensureBotId } from './botid-client'
 import { fastClick } from '../lib/fast-click'
 import { focusPrompt } from '../lib/prompt-focus'
 import { signedInHintCookie, SIGNED_IN_HINT_COOKIE, SIGN_OUT_PENDING_COOKIE } from '../lib/session-cookies'
@@ -471,6 +472,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     const hinted = document.cookie.split(';').some((cookie) => cookie.trim() === `${SIGNED_IN_HINT_COOKIE}=1`)
     if (hinted !== isAuthenticated) {
       document.cookie = signedInHintCookie(isAuthenticated, window.location.protocol === 'https:')
+      if (hinted && !isAuthenticated && process.env.NEXT_PUBLIC_FX0_FREE_PROMPTS === '1') ensureBotId()
     }
   }, [user, isAuthenticated])
   const canAccessSession = hasIdentity && !authBlocked && !booting && sessionId !== 'draft'

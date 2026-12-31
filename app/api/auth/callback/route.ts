@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import { unsealData } from 'iron-session'
 import { NextResponse, type NextRequest } from 'next/server'
-import { AuthError, upsertAccount } from '@/lib/accounts'
+import { AuthError, claimGuestSessions, upsertAccount } from '@/lib/accounts'
 import { getGrantedTeam, publicUser, type TeamProbe } from '@/lib/auth'
 import { logTag } from '@/lib/auth-crypto'
 import { getSessionOptions, sealSessionCookie, selectorCookie, type SessionData } from '@/lib/secure-session'
 import { signedInHintCookie, signOutPendingCookie } from '@/lib/session-cookies'
 import { verifyVercelIdToken } from '@/lib/auth-oidc'
+import { GUEST_COOKIE, readGuestSession } from '@/lib/trial'
 import {
   logAuth, logAuthFailure, requestOrigin, SIGN_IN_UNAVAILABLE_PATH, FLOW_COOKIE_NAME, FLOW_COOKIE_OPTIONS, FLOW_TTL_SECONDS, TOKEN_ENDPOINT,
   isLoginId, SESSION_COOKIE_NAME, validOAuthFlow, validOAuthTokens, type OAuthFlow,
@@ -61,19 +62,44 @@ export async function GET(request: NextRequest) {
       accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt, isLoggedIn: true }
     // Parent-owned account persistence receives identity only, never credentials.
     await upsertAccount(publicUser(session))
+    // Seal session cookies before claiming guest chats so a sealing failure leaves
+    // fx0_guest and guest ownership untouched for retry.
     const cookie = await sealSessionCookie(session)
-    response = NextResponse.redirect(new URL('/', origin))
+    const selector = selectorCookie(session.loginId)
     // Clearing the prior cookie is best effort; never revoke an ongoing grant.
     // A late refresh can recreate it, but cannot change this new selector.
     const previous = request.cookies.get(SESSION_COOKIE_NAME)?.value
-    if (request.nextUrl.origin === origin && isLoginId(previous) && previous !== session.loginId) {
-      sessionCookies.push((await sealSessionCookie(null, previous)).setCookie)
+    const previousCookie = request.nextUrl.origin === origin && isLoginId(previous) && previous !== session.loginId
+      ? await sealSessionCookie(null, previous)
+      : null
+    const secure = process.env.NODE_ENV === 'production'
+    const pendingCookies = [
+      ...(previousCookie ? [previousCookie.setCookie] : []),
+      selector.setCookie,
+      cookie.setCookie,
+      signedInHintCookie(true, secure),
+      signOutPendingCookie(false, secure),
+    ]
+    // Claim same-origin guest chats now so the redirect clears fx0_guest instead of
+    // repeating UPDATEs on SSR and parallel first API calls. On failure, leave
+    // fx0_guest intact so app/page.tsx and withChatRoute retry.
+    const rawGuest = request.nextUrl.origin === origin ? request.cookies.get(GUEST_COOKIE)?.value : undefined
+    if (rawGuest) {
+      try {
+        const guest = await readGuestSession(rawGuest)
+        if (guest) {
+          const { forgetGuestOwner } = await import('@/lib/route-auth')
+          forgetGuestOwner(guest.userId)
+          await claimGuestSessions(guest.userId, session.userId)
+          forgetGuestOwner(guest.userId)
+        }
+        pendingCookies.push(`${GUEST_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`)
+      } catch { /* Keep fx0_guest so SSR/chat routes retry claiming. */ }
     }
-    sessionCookies.push(selectorCookie(session.loginId).setCookie, cookie.setCookie,
-      signedInHintCookie(true, process.env.NODE_ENV === 'production'),
-      signOutPendingCookie(false, process.env.NODE_ENV === 'production'))
+    response = NextResponse.redirect(new URL('/', origin))
     logAuth('auth:login', { user: logTag('user', session.userId), login: logTag('login', session.loginId), rt: logTag('refresh', tokens.refresh_token),
       replaced: isLoginId(previous) && previous !== session.loginId ? logTag('login', previous) : null })
+    sessionCookies.push(...pendingCookies)
   } catch (error) {
     logAuthFailure('auth:callback:failed', error)
     response = !origin
