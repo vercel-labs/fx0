@@ -122,6 +122,39 @@ async function postCapture(url: string, init: RequestInit): Promise<boolean> {
   }
 }
 
+/** Uploads a speculative screenshot after paint so a subsequent screenshot_design hits cache. */
+export async function sendSpeculativeCapture(
+  sessionId: string,
+  revision: number,
+  token: string,
+  reply: CaptureReply | null,
+  full = false,
+): Promise<boolean> {
+  if (!reply || reply.error || !reply.blobs.length) return false
+  const bytes = reply.blobs.reduce((sum, blob) => sum + blob.size, 0)
+  if (reply.blobs.length > MAX_CAPTURE_TILES || bytes > MAX_CAPTURE_BYTES) return false
+  const form = new FormData()
+  for (const blob of reply.blobs) form.append('image', blob)
+  const size = (n: unknown) => (Number.isFinite(n) ? `${Math.round(n as number)}` : '')
+  const params = new URLSearchParams({
+    session: sessionId,
+    spec: '1',
+    rev: String(revision),
+    cap: token,
+    ...(full ? { full: '1' } : {}),
+    ...(size(reply.width) ? { w: size(reply.width) } : {}),
+    ...(size(reply.height) ? { h: size(reply.height) } : {}),
+    ...(reply.truncated ? { truncated: '1' } : {}),
+  })
+  return postCapture(`/api/capture?${params}`, { body: form })
+}
+
+/** Invalidates a previously uploaded speculative screenshot after user interaction. */
+export function invalidateSpeculativeCapture(sessionId: string, revision: number, token: string): void {
+  const params = new URLSearchParams({ session: sessionId, spec: '1', invalidate: '1', rev: String(revision), cap: token })
+  void postCapture(`/api/capture?${params}`, { keepalive: true })
+}
+
 /** Tells the waiting call this tab cannot send a photo, and why. */
 export async function reportCaptureFailure(request: CaptureRequest, reason: CaptureFailure, { keepalive = false } = {}) {
   request.onSettled?.()

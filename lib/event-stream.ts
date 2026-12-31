@@ -1,7 +1,9 @@
 import type { StreamItem } from './events'
 import { localEvents, readEvents } from './journal'
 import { readDraft, type DraftCursor } from './draft-store'
-import { log } from './session'
+import { log, registry } from './session'
+// @ts-expect-error Node strip-types tests require the source extension.
+import { signCaptureToken } from './capture-token.ts'
 
 interface EventStreamOptions {
   afterSeq?: number
@@ -115,7 +117,20 @@ export function createSessionEventStream(sessionId: string, options: EventStream
           sawTerminal = true
           activeTurnId = null
         }
-        send(`id: ${item.seq ?? ''}\ndata: ${JSON.stringify(item)}\n\n`)
+        let wire: StreamItem = item
+        if (
+          item.type === 'artifact' &&
+          typeof item.artifactRevision === 'number' &&
+          item.artifactRevision > 0 &&
+          (item.at == null || Date.now() - item.at < 30_000)
+        ) {
+          const specToken = signCaptureToken(sessionId, String(item.artifactRevision), 'spec')
+          const hintWidth = registry().get(sessionId)?.lastCaptureWidth
+          if (specToken || hintWidth) {
+            wire = { ...item, ...(specToken ? { captureToken: specToken } : {}), ...(hintWidth ? { captureWidth: hintWidth } : {}) }
+          }
+        }
+        send(`id: ${item.seq ?? ''}\ndata: ${JSON.stringify(wire)}\n\n`)
         if (!stopped && item.type === 'capture') {
           log(sessionId, 'capture:delivery', {
             source, seq: item.seq, cid: item.cid, writerInstance: item.instance,

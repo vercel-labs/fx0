@@ -13,6 +13,8 @@ import { type SessionInfo, type SessionView, type StreamItem } from './events.ts
 import { createTranscriptReader, type TranscriptSnapshot } from './transcript.ts'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { AuthError } from './accounts.ts'
+// @ts-expect-error Node strip-types tests require the source extension.
+import { isFreshSpeculativeShot, SPEC_TTL_SECONDS, type SpeculativeShot } from './speculative-capture.ts'
 
 const PREFIX = process.env.FX0_REDIS_PREFIX?.trim() || 'fx0:v1'
 
@@ -440,6 +442,63 @@ export async function sessionExists(sessionId: string): Promise<boolean> {
 
 export async function readSession(sessionId: string): Promise<StoredSession | null> {
   return parseStoredSession(sessionId, await redis().hgetall<Record<string, unknown>>(key(sessionId, 'state')))
+}
+
+// Strictly bounded to two fixed keys per session (viewport and full-page) so a single
+// chat cannot allocate unbounded Redis keys by varying revision or width parameters.
+const specRedisKey = (sessionId: string, full: boolean) => key(sessionId, full ? 'spec:1' : 'spec:0')
+
+type StoredSpeculativeShot = SpeculativeShot & { revision: number }
+
+const WRITE_SPEC_CAPTURE = `
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+local current = tonumber(redis.call('HGET', KEYS[2], 'artifactRevision') or '0') or 0
+if current <= 0 or current ~= tonumber(ARGV[1]) then return 0 end
+redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
+return 1
+`
+
+export async function writeSpeculativeCaptureRedis(
+  sessionId: string,
+  revision: number,
+  full: boolean,
+  _width: number | undefined,
+  shot: SpeculativeShot,
+): Promise<boolean> {
+  const payload = JSON.stringify({ ...shot, revision } satisfies StoredSpeculativeShot)
+  return (await redis().eval<unknown[], number>(
+    WRITE_SPEC_CAPTURE,
+    [key(sessionId, 'deleting'), key(sessionId, 'state'), specRedisKey(sessionId, full)],
+    [String(revision), payload, String(SPEC_TTL_SECONDS)],
+  )) === 1
+}
+
+export async function readSpeculativeCaptureRedis(
+  sessionId: string,
+  revision: number,
+  full: boolean,
+  width?: number,
+): Promise<SpeculativeShot | null> {
+  try {
+    const raw = await eventsReader().get<unknown>(specRedisKey(sessionId, full))
+    if (raw == null) return null
+    const parsed = parseJson<StoredSpeculativeShot>(raw)
+    if (parsed?.revision !== revision || !isFreshSpeculativeShot(parsed)) return null
+    if (width != null && (parsed.width == null || Math.abs(parsed.width - width) > 1)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export async function deleteSpeculativeCaptureRedis(sessionId: string): Promise<void> {
+  await redis().del(specRedisKey(sessionId, false), specRedisKey(sessionId, true))
+}
+
+export async function readArtifactRevision(sessionId: string): Promise<number> {
+  const raw = await redis().hget<unknown>(key(sessionId, 'state'), 'artifactRevision')
+  const n = Number(raw ?? 0)
+  return Number.isSafeInteger(n) && n > 0 ? n : 0
 }
 
 export async function readSessionView(sessionId: string): Promise<SessionView> {

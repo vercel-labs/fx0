@@ -1,3 +1,4 @@
+import { after } from 'next/server'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { AuthError, validSessionId } from '../../../lib/accounts.ts'
 // @ts-expect-error Node strip-types tests require the source extension.
@@ -6,9 +7,11 @@ import { CAPTURE_FAILURES, CAPTURE_TIMING_HEADER, MAX_CAPTURE_BYTES, MAX_CAPTURE
 // @ts-expect-error Node strip-types tests require the source extension.
 import { verifyCaptureToken } from '../../../lib/capture-token.ts'
 import { imageDimensions, sniffImageType } from '../../../lib/image-sniff'
-import { acknowledgeCapture, answerCapture } from '../../../lib/journal'
+import { acknowledgeCapture, answerCapture, deleteSpeculativeCaptureRedis, writeSpeculativeCaptureRedis } from '../../../lib/journal'
 import { withSessionRoute } from '../../../lib/route-auth'
 import { INSTANCE, log } from '../../../lib/session'
+// @ts-expect-error Node strip-types tests require the source extension.
+import { invalidateLocalSpeculativeCapture, putLocalSpeculativeCapture } from '../../../lib/speculative-capture.ts'
 
 // Match /api/prompt so this route can share its function's warm instances.
 // The platform still decides which instance handles each request.
@@ -56,6 +59,75 @@ function tabTiming(header: string | null): TabTiming | null {
 
 type CaptureRouteTiming = { authMs?: number; readMs?: number; storeMs?: number }
 
+async function parseUploadedImages(request: Request): Promise<
+  | { ok: true; images: { mimeType: string; data: string }[]; bytes: number }
+  | { ok: false; status: number; error: string; reason: CaptureFailure }
+> {
+  const length = Number(request.headers.get('content-length'))
+  if (!(length > 0)) return { ok: false, status: 411, error: 'length required', reason: 'refused' }
+  if (length > MAX_CAPTURE_BYTES + 4096) return { ok: false, status: 413, error: 'capture too large', reason: 'too-large' }
+  let files: File[]
+  try {
+    files = (await request.formData()).getAll('image').filter((entry): entry is File => entry instanceof File)
+  } catch {
+    return { ok: false, status: 400, error: 'invalid capture', reason: 'refused' }
+  }
+  if (!files.length || files.length > MAX_CAPTURE_TILES) return { ok: false, status: 400, error: 'invalid capture', reason: 'refused' }
+  const bytes = files.reduce((sum, file) => sum + file.size, 0)
+  if (bytes > MAX_CAPTURE_BYTES) return { ok: false, status: 413, error: 'capture too large', reason: 'too-large' }
+  const images: { mimeType: string; data: string }[] = []
+  for (const file of files) {
+    const raw = new Uint8Array(await file.arrayBuffer())
+    const mimeType = sniffImageType(raw)
+    const dimensions = mimeType && CAPTURE_TYPES.has(mimeType) ? imageDimensions(raw, mimeType) : null
+    if (!mimeType || !dimensions || dimensions.width < 1 || dimensions.height < 1 || dimensions.width > MAX_SIDE || dimensions.height > MAX_SIDE) {
+      return { ok: false, status: 415, error: 'capture is not an image', reason: 'refused' }
+    }
+    images.push({ mimeType, data: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('base64') })
+  }
+  return { ok: true, images, bytes }
+}
+
+async function handleSpeculativeCapture(
+  request: Request,
+  sessionId: string,
+  params: URLSearchParams,
+  arrived: number,
+  metrics: CaptureRouteTiming,
+): Promise<Response> {
+  metrics.authMs = performance.now() - arrived
+  const revision = Number(params.get('rev'))
+  if (!Number.isSafeInteger(revision) || revision <= 0) return Response.json({ error: 'invalid revision' }, { status: 400 })
+  if (params.get('invalidate') === '1') {
+    invalidateLocalSpeculativeCapture(sessionId, revision)
+    after(() => deleteSpeculativeCaptureRedis(sessionId).catch(() => {}))
+    metrics.storeMs = 0
+    return Response.json({ ok: true })
+  }
+  const reading = performance.now()
+  const parsed = await parseUploadedImages(request)
+  metrics.readMs = performance.now() - reading
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: parsed.status })
+  const size = (name: string) => { const n = Number(params.get(name)); return Number.isInteger(n) && n > 0 && n <= MAX_SIDE ? n : undefined }
+  const full = params.get('full') === '1'
+  const width = size('w')
+  const height = size('h')
+  const shot = {
+    images: parsed.images,
+    width,
+    height,
+    truncated: params.get('truncated') === '1',
+    capturedAt: Date.now(),
+  }
+  const storing = performance.now()
+  putLocalSpeculativeCapture(sessionId, revision, full, width, shot)
+  metrics.storeMs = performance.now() - storing
+  // Persist to Redis asynchronously for cross-instance hits without blocking the response.
+  after(() => writeSpeculativeCaptureRedis(sessionId, revision, full, width, shot).catch(() => {}))
+  log(sessionId, 'capture:spec:stored', { revision, full, width, bytes: parsed.bytes })
+  return Response.json({ ok: true, speculative: true })
+}
+
 // A tab's reply for screenshot_design (lib/capture-protocol.ts): optional delayed `?ack=1`,
 // then either `?failed=<reason>` or the photo itself, one image or a full page's
 // tiles, as multipart form data. Every reply counts only for the capture the tool call is
@@ -94,33 +166,10 @@ async function handleCapture(
     log(sessionId, 'capture:refused', { status, reason, accepted })
     return Response.json({ error }, { status })
   }
-  // A multipart body adds a few hundred bytes per image around the images themselves. A
-  // browser always sends its length; one without it is refused before it is read.
-  const length = Number(request.headers.get('content-length'))
-  if (!(length > 0)) return refuse(411, 'length required', 'refused')
-  if (length > MAX_CAPTURE_BYTES + 4096) return refuse(413, 'capture too large', 'too-large')
   const reading = performance.now()
-  let files: File[]
-  try {
-    files = (await request.formData()).getAll('image').filter((entry): entry is File => entry instanceof File)
-  } catch {
-    return refuse(400, 'invalid capture', 'refused')
-  }
-  if (!files.length || files.length > MAX_CAPTURE_TILES) return refuse(400, 'invalid capture', 'refused')
-  const bytes = files.reduce((sum, file) => sum + file.size, 0)
-  if (bytes > MAX_CAPTURE_BYTES) return refuse(413, 'capture too large', 'too-large')
-  const images: { mimeType: string; data: string }[] = []
-  for (const file of files) {
-    const bytes = new Uint8Array(await file.arrayBuffer())
-    // A header that names an image is not enough: one the model's provider cannot size would
-    // fail the whole model request.
-    const mimeType = sniffImageType(bytes)
-    const dimensions = mimeType && CAPTURE_TYPES.has(mimeType) ? imageDimensions(bytes, mimeType) : null
-    if (!mimeType || !dimensions || dimensions.width < 1 || dimensions.height < 1 || dimensions.width > MAX_SIDE || dimensions.height > MAX_SIDE) {
-      return refuse(415, 'capture is not an image', 'refused')
-    }
-    images.push({ mimeType, data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') })
-  }
+  const parsed = await parseUploadedImages(request)
+  if (!parsed.ok) return refuse(parsed.status, parsed.error, parsed.reason)
+  const { images, bytes } = parsed
   const readMs = metrics.readMs = performance.now() - reading
   // The viewport the tab photographed only labels the photo for the model.
   const size = (name: string) => { const n = Number(params.get(name)); return Number.isInteger(n) && n > 0 && n <= MAX_SIDE ? n : undefined }
@@ -144,12 +193,23 @@ export async function POST(request: Request): Promise<Response> {
   const params = new URL(request.url).searchParams
   const cap = params.get('cap')
   const sessionId = params.get('session') ?? ''
+  const isSpec = params.get('spec') === '1'
+  const rev = params.get('rev') ?? ''
   const cid = params.get('cid') ?? ''
+  const tokenValid = !!(
+    cap &&
+    validSessionId(sessionId) &&
+    (isSpec
+      ? /^\d+$/.test(rev) && verifyCaptureToken(cap, sessionId, rev, 'spec')
+      : CAPTURE_ID.test(cid) && verifyCaptureToken(cap, sessionId, cid, 'capture'))
+  )
   let response: Response
-  if (cap && validSessionId(sessionId) && CAPTURE_ID.test(cid) && verifyCaptureToken(cap, sessionId, cid, 'capture')) {
+  if (tokenValid) {
     try {
       assertSameOrigin(request)
-      response = await handleCapture(request, sessionId, params, arrivedAt, started, metrics)
+      response = isSpec
+        ? await handleSpeculativeCapture(request, sessionId, params, started, metrics)
+        : await handleCapture(request, sessionId, params, arrivedAt, started, metrics)
       response.headers.set('cache-control', 'private, no-store')
     } catch (error) {
       response = Response.json({ error: error instanceof AuthError ? error.message : 'Request failed' }, {
@@ -157,8 +217,17 @@ export async function POST(request: Request): Promise<Response> {
         headers: { 'cache-control': 'private, no-store' },
       })
     }
+  } else if (isSpec) {
+    // Speculative writes/invalidations strictly require a server-issued 'spec' token so a
+    // client cannot invent arbitrary revisions via the session-cookie fallback.
+    response = Response.json({ error: 'invalid capture token' }, {
+      status: 403,
+      headers: { 'cache-control': 'private, no-store' },
+    })
   } else {
-    response = await withSessionRoute((req, { id }) => handleCapture(req, id, params, arrivedAt, started, metrics))(request)
+    response = await withSessionRoute((req, { id }) =>
+      handleCapture(req, id, params, arrivedAt, started, metrics),
+    )(request)
   }
   // Emit instance/timing diagnostics only on authenticated 2xx responses so unauthenticated
   // or rejected probes cannot use them as a warmth or timing oracle.

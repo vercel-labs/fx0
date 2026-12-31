@@ -10,7 +10,7 @@ const fakes = {
   './journal': dataUrl(`export const localEvents = globalThis.__fx0EventStream.localEvents
 export const readEvents = async () => { const fake = globalThis.__fx0EventStream; fake.reads += 1; return fake.read ? fake.read() : [] }`),
   './draft-store': dataUrl('export const readDraft = async () => globalThis.__fx0EventStream.readDraft?.() ?? null'),
-  './session': dataUrl('export const log = (session, event, detail) => globalThis.__fx0EventStream.logs.push({ session, event, ...detail })'),
+  './session': dataUrl('export const log = (session, event, detail) => globalThis.__fx0EventStream.logs.push({ session, event, ...detail }); export const registry = () => new Map()'),
 }
 registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.endsWith('/lib/event-stream.ts') && fakes[specifier]) return { url: fakes[specifier], shortCircuit: true }

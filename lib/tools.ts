@@ -85,6 +85,41 @@ export function createTools(host: ToolHost, opts: { allowSubagent?: boolean } = 
     },
   }
 
+  function formatCapture(
+    shot: { images: { mimeType: string; data: string }[]; revision: number; width?: number; height?: number; truncated?: boolean },
+    full: boolean,
+  ): { caption: string; images: { type: 'image'; mimeType: string; data: string }[] } {
+    const size = `${shot.width ?? '?'}x${shot.height ?? '?'} CSS px`
+    const caption = full
+      ? `Full-page screenshot of design revision ${shot.revision}, ${size}, in ${shot.images.length} viewport-high image${shot.images.length === 1 ? '' : 's'}, top to bottom.` +
+        (shot.truncated ? ' The page continues below the last image.' : '')
+      : `Screenshot of design revision ${shot.revision}, ${size}, as the preview shows it.`
+    return { caption, images: shot.images.map((image) => ({ type: 'image', ...image })) }
+  }
+
+  async function maybeInlineCapture(
+    result: { ok: true; revision: number; changed: boolean },
+    input: { capture?: boolean; capture_full_page?: boolean; capture_width?: number },
+    ctx?: { signal?: AbortSignal; executionId?: string },
+  ): Promise<FxToolResult | { ok: true; revision: number; changed: boolean; screenshotError: string } | null> {
+    if (input?.capture !== true || !result.changed || !ctx?.signal) return null
+    const full = input.capture_full_page === true
+    const width = captureWidth(input.capture_width)
+    try {
+      const shot = await host.captureDesign(ctx.signal, { toolCallId: ctx.executionId, full, ...(width ? { width } : {}) })
+      const { caption, images } = formatCapture(shot, full)
+      return { type: 'libfx.tool-result', text: `${JSON.stringify(result)}\n\n${caption}`, images }
+    } catch (error) {
+      return { ...result, screenshotError: error instanceof Error ? error.message : 'unknown error' }
+    }
+  }
+
+  const captureSchemaProps = {
+    capture: { type: 'boolean', description: 'Optional: immediately capture and return a screenshot in this same tool result (saves a follow-up screenshot_design turn) when visual verification is needed.' },
+    capture_full_page: { type: 'boolean', description: 'When capture is true, capture the whole page instead of only the visible viewport.' },
+    capture_width: { type: 'integer', minimum: CAPTURE_WIDTH.min, maximum: CAPTURE_WIDTH.max, description: 'When capture is true, capture at this viewport width in CSS px.' },
+  }
+
   const publishDesign: FxHostTool = {
     name: 'publish_design',
     description:
@@ -93,15 +128,19 @@ export function createTools(host: ToolHost, opts: { allowSubagent?: boolean } = 
       type: 'object',
       properties: {
         html: { type: 'string', description: 'The complete self-contained HTML document.' },
+        ...captureSchemaProps,
       },
       required: ['html'],
       additionalProperties: false,
     },
-    async execute(input: { html: string }) {
+    async execute(input: { html: string; capture?: boolean; capture_full_page?: boolean; capture_width?: number }, ctx?: { signal?: AbortSignal; executionId?: string }) {
       host.reportInvocation('publish_design')
       const result = await host.publishDesign(input.html)
+      if (!result.ok || !result.changed) return result
+      const captured = await maybeInlineCapture(result, input, ctx)
+      if (captured) return captured
       // A rule in the instructions alone was skipped; the reminder lands where the model decides to reply.
-      return result.ok && result.changed ? { ...result, next: VERIFY_REMINDER } : result
+      return { ...result, next: VERIFY_REMINDER }
     },
   }
 
@@ -127,15 +166,19 @@ export function createTools(host: ToolHost, opts: { allowSubagent?: boolean } = 
             additionalProperties: false,
           },
         },
+        ...captureSchemaProps,
       },
       required: ['edits'],
       additionalProperties: false,
     },
-    async execute(input: { edits: { old_string: string; new_string: string }[] }) {
+    async execute(input: { edits: { old_string: string; new_string: string }[]; capture?: boolean; capture_full_page?: boolean; capture_width?: number }, ctx?: { signal?: AbortSignal; executionId?: string }) {
       host.reportInvocation('edit_design')
       const edits = Array.isArray(input?.edits) ? input.edits : []
       const result = await host.editDesign(edits.map((edit) => ({ oldString: edit.old_string, newString: edit.new_string })))
-      return result.ok && result.changed ? { ...result, next: EDIT_VERIFY_REMINDER } : result
+      if (!result.ok || !result.changed) return result
+      const captured = await maybeInlineCapture(result, input, ctx)
+      if (captured) return captured
+      return { ...result, next: EDIT_VERIFY_REMINDER }
     },
   }
 
@@ -165,12 +208,8 @@ export function createTools(host: ToolHost, opts: { allowSubagent?: boolean } = 
         const shot = await host.captureDesign(signal, { toolCallId: executionId, full, ...(width ? { width } : {}) })
         const base64Bytes = shot.images.reduce((sum, image) => sum + image.data.length, 0)
         host.log('tool:screenshot_design:done', { ms: Date.now() - t0, revision: shot.revision, images: shot.images.length, base64Bytes })
-        const size = `${shot.width ?? '?'}x${shot.height ?? '?'} CSS px`
-        const text = full
-          ? `Full-page screenshot of design revision ${shot.revision}, ${size}, in ${shot.images.length} viewport-high image${shot.images.length === 1 ? '' : 's'}, top to bottom.` +
-            (shot.truncated ? ' The page continues below the last image.' : '')
-          : `Screenshot of design revision ${shot.revision}, ${size}, as the preview shows it.`
-        return { type: 'libfx.tool-result', text, images: shot.images.map((image) => ({ type: 'image', ...image })) }
+        const { caption, images } = formatCapture(shot, full)
+        return { type: 'libfx.tool-result', text: caption, images }
       } catch (error) {
         const message = error instanceof Error ? error.message : 'unknown error'
         host.log('tool:screenshot_design:error', { ms: Date.now() - t0, error: message })

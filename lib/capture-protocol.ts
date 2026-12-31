@@ -33,6 +33,7 @@ export const CAPTURE_FAILURES = {
   'not-painted': 'the design did not finish painting in time',
   'no-reply': 'the design did not answer the capture request in time',
   'refused': 'the photo the tab sent was refused as not a valid image',
+  'tab-hidden': 'the fx0 tab is hidden behind another tab or window',
 } as const
 export type CaptureFailure = keyof typeof CAPTURE_FAILURES
 
@@ -73,6 +74,12 @@ export const MAX_CAPTURE_TILES = 8
 export const CAPTURE_ACK_MS = 5_000
 /** Fast captures skip the extra `?ack=1` POST and send it only after this delay. */
 export const CAPTURE_ACK_DELAY_MS = 1_500
+/** Short settle delay after paint before starting a background speculative capture. */
+export const CAPTURE_SPEC_DEBOUNCE_MS = 60
+/** Maximum age of a speculative screenshot eligible to answer screenshot_design. */
+export const CAPTURE_SPEC_FRESH_MS = 10_000
+/** Grace period before a hidden tab reports tab-hidden instead of waiting the full 5s ack window. */
+export const CAPTURE_HIDDEN_GRACE_MS = 600
 /** The capture library's own limit inside the frame. */
 export const CAPTURE_LIBRARY_MS = 20_000
 /** How long a tab may take to return a photo once it asks the frame. */
