@@ -60,10 +60,14 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
     return a.namespaceURI === b.namespaceURI && a.localName === b.localName && a.id === b.id
   }
   function sameAttributes(a: Element, b: Element): boolean {
-    return a.attributes.length === b.attributes.length && [...a.attributes].every(attribute => {
+    const attrs = a.attributes
+    if (attrs.length !== b.attributes.length) return false
+    for (let index = 0; index < attrs.length; index++) {
+      const attribute = attrs[index]
       const other = b.getAttributeNodeNS(attribute.namespaceURI, attribute.localName)
-      return other?.name === attribute.name && other.value === attribute.value
-    })
+      if (!other || other.name !== attribute.name || other.value !== attribute.value) return false
+    }
+    return true
   }
   function children(node: Node): Node[] {
     // Template contents must also be compared, but can never be live patch targets.
@@ -84,7 +88,11 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
     return isStyle(element) && element.getAttribute('data-fx0-fonts') === '' && element.attributes.length === 1 && textOnly(element)
   }
   function textOnly(element: Element): boolean {
-    return [...element.childNodes].every(node => node.nodeType === 3)
+    const nodes = element.childNodes
+    for (let index = 0; index < nodes.length; index++) {
+      if (nodes[index].nodeType !== 3) return false
+    }
+    return true
   }
   function bounded(source: unknown, render: unknown): source is string {
     return typeof source === 'string' && source.length <= sourceLimit &&
@@ -166,13 +174,18 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
         if (rendered) successors.set(before, after)
         const locked = inert || before.localName === 'script'
         let styleChanged = false
-        for (const attribute of [...before.attributes, ...after.attributes]) {
+        const checkAttrDiff = (attribute: Attr) => {
           const left = before.getAttributeNodeNS(attribute.namespaceURI, attribute.localName)
           const right = after.getAttributeNodeNS(attribute.namespaceURI, attribute.localName)
-          if (left?.name === right?.name && left?.value === right?.value) continue
+          if (left?.name === right?.name && left?.value === right?.value) return
           if (locked || attribute.namespaceURI !== null || attribute.name !== 'style' ||
             !identified(before, previous, rendered) || !identified(after, next, rendered)) reject('unsupported-attribute-change')
           styleChanged = true
+        }
+        for (let index = 0; index < before.attributes.length; index++) checkAttrDiff(before.attributes[index])
+        for (let index = 0; index < after.attributes.length; index++) {
+          const attribute = after.attributes[index]
+          if (!before.hasAttributeNS(attribute.namespaceURI, attribute.localName)) checkAttrDiff(attribute)
         }
         if (rendered && styleChanged) changes.push({ kind: 'style', before, after })
         if (!locked && isStyle(before) && textOnly(before) && textOnly(after)) {

@@ -71,7 +71,8 @@ function renderHooks(Component) {
       const internals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
       const previous = internals.H
       internals.H = dispatcher
-      try { return Component(props) } finally { internals.H = previous }
+      const renderFn = typeof Component === 'function' ? Component : Component.type
+      try { return renderFn(props) } finally { internals.H = previous }
     },
     flush() { const pending = effects; effects = []; for (const effect of pending) effect() },
     cleanup() { for (const cleanup of cleanups) cleanup?.() },
@@ -81,6 +82,9 @@ function find(node, predicate) {
   if (!node || typeof node !== 'object') return null
   if (predicate(node)) return node
   if (node.type === Transcript) return find(renderHooks(Transcript.type).render(node.props), predicate)
+  if (typeof node.props?.children === 'function' && node.props.live !== undefined) {
+    return find(node.props.children(node.props.live), predicate)
+  }
   // A streamed region's Suspense fallback renders ChatApp's live state.
   for (const child of React.Children.toArray([node.props?.fallback, node.props?.children])) {
     const result = find(child, predicate)
@@ -104,7 +108,7 @@ function browser(t, routes = {}) {
   t.mock.method(globalThis, 'setTimeout', (callback) => { timers.push(callback); return 1 })
   t.mock.method(globalThis, 'clearTimeout', () => {})
   const cleanups = []
-  const previous = { window: globalThis.window, document: globalThis.document, requestAnimationFrame: globalThis.requestAnimationFrame }
+  const previous = { window: globalThis.window, document: globalThis.document, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame }
   globalThis.window = {
     innerWidth: 1280, sessionStorage: storage, location: { href: 'http://localhost/', search: '', protocol: 'http:' },
     history: { replaceState() {}, pushState() {} },
@@ -113,7 +117,19 @@ function browser(t, routes = {}) {
   }
   const cookies = new Map()
   globalThis.document = { get cookie() { return [...cookies].map(([key, value]) => `${key}=${value}`).join('; ') }, set cookie(raw) { const [key, value] = raw.split(';')[0].split('='); cookies.set(key, value) }, title: '', visibilityState: 'visible', documentElement: { style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, addEventListener() {}, removeEventListener() {}, querySelector: () => null }
-  globalThis.requestAnimationFrame = () => 1
+  let rafSeq = 0
+  const rafs = new Map()
+  globalThis.requestAnimationFrame = (callback) => {
+    const id = ++rafSeq
+    rafs.set(id, callback)
+    return id
+  }
+  globalThis.cancelAnimationFrame = (id) => { rafs.delete(id) }
+  const flushRaf = () => {
+    const queued = [...rafs.entries()]
+    rafs.clear()
+    for (const [, callback] of queued) callback(performance.now())
+  }
   t.after(() => {
     for (const cleanup of cleanups) cleanup()
     for (const [name, value] of Object.entries(previous)) {
@@ -133,7 +149,7 @@ function browser(t, routes = {}) {
     if (routes[url]) return routes[url](init)
     assert.fail(`Unexpected private request: ${url}`)
   })
-  return { storage, requests, timers, cleanups }
+  return { storage, requests, timers, cleanups, flushRaf }
 }
 
 function mount(t, ui, data = guestBoot, { booted = true } = {}) {
@@ -158,7 +174,7 @@ function mount(t, ui, data = guestBoot, { booted = true } = {}) {
     chat, composer,
     account() { adopt(initial.account, account); tree = chat.render(initial); composerTree = composer.render(composerProps()); chat.flush() },
     boot() { boot(); tree = chat.render(initial); composerTree = composer.render(composerProps()); chat.flush() },
-    render() { tree = chat.render(initial); composerTree = composer.render(composerProps()); return tree },
+    render() { ui.flushRaf?.(); tree = chat.render(initial); composerTree = composer.render(composerProps()); return tree },
     dialog() { return find(tree, (node) => typeof node.props?.onSignIn === 'function' && 'reauthorize' in node.props)?.props ?? { open: false } },
     handle() { return composerProps().ref.current },
     send() { find(composerTree, (node) => node.props?.['aria-label'] === 'Send message').props.onClick({ detail: 0 }) },
@@ -1281,7 +1297,7 @@ test('an attached image thumbnail opens the image full size', (t) => {
   const thumbnail = find(tree, (node) => node.type === 'button')
   assert.equal(thumbnail.props['aria-label'], 'View attached image 1')
   assert.equal(find(thumbnail, (node) => node.type === 'img').props.src, props.src)
-  assert.equal(find(tree, (node) => node.props?.open !== undefined).props.open, false)
+  assert.equal(find(tree, (node) => node.props?.open !== undefined), null)
   thumbnail.props.onClick()
   tree = view.render(props)
   const dialog = find(tree, (node) => node.props?.open !== undefined)
@@ -1533,7 +1549,7 @@ test('signout immediately clears the app, fences late boot data and offers retry
   rail().onDelete('other-private')
   app.render()
   const controls = renderHooks(AccountMenu)
-  const accountProps = () => rail().account.props.fallback.props
+  const accountProps = () => find(rail().account, (node) => node.type === AccountMenu).props
   const menu = controls.render(accountProps())
   find(menu, node => node.type === 'button' && node.props.children?.some?.(child => child?.props?.children === 'sign out')).props.onClick({ detail: 0 })
   app.render()

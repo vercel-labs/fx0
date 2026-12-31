@@ -319,8 +319,14 @@ export function createSessionEventStream(sessionId: string, options: EventStream
       pollEventsSoon(0)
       heartbeat = setInterval(() => send(': ping\n\n'), 15_000)
       if (options.wake) {
+        let lastWakeAt = Date.now()
         options.wake()
-        wakeTimer = setInterval(options.wake, 5_000)
+        wakeTimer = setInterval(() => {
+          const now = Date.now()
+          if (!running && now - lastWakeAt < 30_000) return
+          lastWakeAt = now
+          options.wake!()
+        }, 5_000)
       }
       if (options.maxLifetimeMs) {
         lifetimeTimer = setTimeout(() => {

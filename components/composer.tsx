@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, use, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
+import { memo, Suspense, use, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
 import { type GuestDraft } from './guest-draft'
 import { AuthRouteError, fetchUi } from './auth-ui'
 import { IconFileText } from './geist-icons'
@@ -182,7 +182,7 @@ function PreferredModelLabel({ preference, sessionId, booting, defaultModel }: {
   return <span className="truncate">{(picked.endsWith('-fast') ? picked.slice(0, -'-fast'.length) : picked).split('/').at(-1)}</span>
 }
 
-export default function Composer({
+export default memo(function Composer({
   ref,
   persistSettings,
   busy,
@@ -291,12 +291,29 @@ export default function Composer({
       if (stored) setValue((current) => current || stored)
     } catch { /* Storage is optional. */ }
   }, [])
-  useEffect(() => {
+  const latestPromptValue = useRef(value)
+  latestPromptValue.current = value
+  const flushPromptDraft = useCallback(() => {
     try {
-      if (value) window.sessionStorage.setItem(PROMPT_KEY, value)
+      if (latestPromptValue.current) window.sessionStorage.setItem(PROMPT_KEY, latestPromptValue.current)
       else window.sessionStorage.removeItem(PROMPT_KEY)
     } catch { /* Storage is optional. */ }
-  }, [value])
+  }, [])
+  useEffect(() => {
+    if (!value) {
+      flushPromptDraft()
+      return
+    }
+    const timer = setTimeout(flushPromptDraft, 200)
+    return () => clearTimeout(timer)
+  }, [value, flushPromptDraft])
+  useEffect(() => {
+    window.addEventListener('pagehide', flushPromptDraft)
+    return () => {
+      window.removeEventListener('pagehide', flushPromptDraft)
+      flushPromptDraft()
+    }
+  }, [flushPromptDraft])
 
   useImperativeHandle(ref, () => ({
     getDraft: () => ({ text: value, images, designMd }),
@@ -1427,4 +1444,4 @@ export default function Composer({
       </div>
     </div>
   )
-}
+})

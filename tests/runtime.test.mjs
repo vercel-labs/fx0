@@ -390,7 +390,8 @@ test('a chat started with a DESIGN.md carries it in the instructions of every pr
 test('the instructions make the agent screenshot its design when implementing or replicating one', async (t) => {
   const f = fixture(t)
   await runtime.submitPrompt(boundHost('reference-chat'), 'Ada', 'Reimplement this exactly')
-  const { instructions } = f.sent[0].sessionOptions
+  assert.equal(f.sent[0].sessionOptions.instructions, undefined, 'default instructions inherit from agentOptions without duplicating into every input event')
+  const { instructions } = f.agentOptions
   assert.match(instructions, /asks to implement, replicate, recreate, clone, or match a design, page, or site, whether from an attached image, a URL, or a description, or asks for an exact copy, verify before reporting: after publishing, call screenshot_design/)
   assert.match(instructions, /at the reference's CSS viewport width when known, not its raw or downscaled pixel width/)
   assert.match(instructions, /Without density evidence, do not assume 2x or 3x/)
@@ -438,7 +439,8 @@ test('attached images upload while libfx admits the prompt; the model gets their
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(f.sent.length, 1, 'libfx has the prompt before the upload finished')
   assert.equal(f.sent[0].input[0].text, '[Ada] Use my logo\n\n[Attached images the design can show: Image #1 = fx0-asset:AbCdEfGhIjKlMnOpQrStUvWx]')
-  assert.match(f.sent[0].sessionOptions.instructions, /preserve its on-screen scale as well as its proportions/)
+  assert.equal(f.sent[0].sessionOptions.instructions, undefined)
+  assert.match(f.agentOptions.instructions, /preserve its on-screen scale as well as its proportions/)
   finishUpload()
   await submitted
   assert.ok(!f.events.some((item) => item.type === 'error'))

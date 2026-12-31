@@ -363,6 +363,7 @@ async function loadDesignCapture(t, fetchImpl) {
         return {
           format: 'module', shortCircuit: true,
           source: `
+            export const memo = (fn) => fn;
             export const useRef = (init) => globalThis.__dcReact.useRef(init);
             export const useState = (init) => globalThis.__dcReact.useState(init);
             export const useLayoutEffect = (fn, deps) => globalThis.__dcReact.useLayoutEffect(fn, deps);

@@ -1,6 +1,6 @@
 'use client'
 
-import { useId, useState, type ReactNode } from 'react'
+import { memo, useId, useState, type ReactNode } from 'react'
 import {
   IconTerminal,
   IconFileText,
@@ -88,7 +88,7 @@ export function formatDuration(ms: number): string {
   return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`
 }
 
-function ToolWidget({
+const ToolWidget = memo(function ToolWidget({
   name,
   command,
   status,
@@ -194,7 +194,7 @@ function ToolWidget({
       )}
     </section>
   )
-}
+})
 
 export function ActivityGroup({
   entries,

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { loadCached, readCached } from './cached-fetch'
 import { buyCreditsUrl, useCredits } from './credits'
 import { fastClick } from '../lib/fast-click'
@@ -28,7 +28,7 @@ function formatBalance(balance: number | null | undefined): string {
 const rowClassName = 'flex w-full items-center gap-2 px-2 py-1.5 text-left'
 const interactiveRow = 'outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent disabled:opacity-60'
 
-export default function AccountMenu({ user, team = null, onSignOut, signOutStatus = null, onSignIn, onSwitchTeam, onGrantTeams, sidebar = false, side = sidebar ? 'top' : 'bottom' }: {
+export default memo(function AccountMenu({ user, team = null, onSignOut, signOutStatus = null, onSignIn, onSwitchTeam, onGrantTeams, sidebar = false, side = sidebar ? 'top' : 'bottom' }: {
   // undefined while the page is still learning who is signed in.
   user: AccountUser | null | undefined
   team?: string | null
@@ -188,4 +188,4 @@ export default function AccountMenu({ user, team = null, onSignOut, signOutStatu
       </PopoverContent>
     </Popover>
   )
-}
+})

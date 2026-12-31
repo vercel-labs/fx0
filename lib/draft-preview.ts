@@ -44,16 +44,33 @@ function rootAttributes(html: string): Map<string, string> {
 // published design embeds the real one, never the browser's broken-image icon.
 const DRAFT_IMAGE_PLACEHOLDER = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="100%" height="100%" fill="#808080" fill-opacity="0.15"/></svg>')}`
 
+let cachedDocGetters: {
+  documentElement: () => HTMLElement
+  head: () => HTMLHeadElement | null
+  body: () => HTMLElement | null
+} | null = null
+
+function docGetters() {
+  if (!cachedDocGetters) {
+    cachedDocGetters = {
+      documentElement: Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement')!.get as () => HTMLElement,
+      head: Object.getOwnPropertyDescriptor(Document.prototype, 'head')!.get as () => HTMLHeadElement | null,
+      body: Object.getOwnPropertyDescriptor(Document.prototype, 'body')!.get as () => HTMLElement | null,
+    }
+  }
+  return cachedDocGetters
+}
+
 function getDocumentElement(doc: Document): HTMLElement {
-  return Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement')!.get!.call(doc) as HTMLElement
+  return docGetters().documentElement.call(doc)
 }
 
 function getDocumentHead(doc: Document): HTMLHeadElement | null {
-  return Object.getOwnPropertyDescriptor(Document.prototype, 'head')!.get!.call(doc) as HTMLHeadElement | null
+  return docGetters().head.call(doc)
 }
 
 function getDocumentBody(doc: Document): HTMLElement | null {
-  return Object.getOwnPropertyDescriptor(Document.prototype, 'body')!.get!.call(doc) as HTMLElement | null
+  return docGetters().body.call(doc)
 }
 
 function createDocElement<K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K): HTMLElementTagNameMap[K] {
@@ -62,7 +79,9 @@ function createDocElement<K extends keyof HTMLElementTagNameMap>(doc: Document, 
 
 function clean(element: Element) {
   const image = element.localName === 'img'
-  for (const attribute of [...element.attributes]) {
+  const attrs = element.attributes
+  for (let index = attrs.length - 1; index >= 0; index--) {
+    const attribute = attrs[index]
     const name = attribute.name.toLowerCase()
     const value = attribute.value.trim()
     if (name.startsWith('on') || SHADOWROOT_ATTRIBUTE.test(attribute.name) || (image && name === 'name') ||
@@ -112,11 +131,16 @@ function sameNode(a: Node, b: Node): boolean {
 }
 
 function syncAttributes(element: Element, next: Element | null) {
-  for (const attr of [...element.attributes]) {
+  const currentAttrs = element.attributes
+  const nextAttrs = next?.attributes
+  if (currentAttrs.length === 0 && (!nextAttrs || nextAttrs.length === 0)) return
+  for (let index = currentAttrs.length - 1; index >= 0; index--) {
+    const attr = currentAttrs[index]
     if (!next?.hasAttributeNS(attr.namespaceURI, attr.localName)) element.removeAttributeNS(attr.namespaceURI, attr.localName)
   }
-  if (!next) return
-  for (const attr of [...next.attributes]) {
+  if (!nextAttrs) return
+  for (let index = 0; index < nextAttrs.length; index++) {
+    const attr = nextAttrs[index]
     if (element.getAttributeNS(attr.namespaceURI, attr.localName) !== attr.value) {
       element.setAttributeNS(attr.namespaceURI, attr.name, attr.value)
     }
@@ -124,15 +148,19 @@ function syncAttributes(element: Element, next: Element | null) {
 }
 
 function patchChildren(target: Node, source: Node) {
+  if (!target.firstChild && !source.firstChild) return
   const owner = target.ownerDocument!
-  const keyed = new Map<string, Element>()
+  let keyed: Map<string, Element> | null = null
   for (let child = target.firstChild; child; child = child.nextSibling) {
-    if (child.nodeType === 1 && (child as Element).id) keyed.set((child as Element).id, child as Element)
+    if (child.nodeType === 1 && (child as Element).id) {
+      keyed ??= new Map()
+      keyed.set((child as Element).id, child as Element)
+    }
   }
   let current = target.firstChild
-  for (const desired of [...source.childNodes]) {
+  for (let desired = source.firstChild; desired; desired = desired.nextSibling) {
     if (!current || !sameNode(current, desired)) {
-      const match = desired.nodeType === 1 ? keyed.get((desired as Element).id) : undefined
+      const match = keyed && desired.nodeType === 1 ? keyed.get((desired as Element).id) : undefined
       if (match?.parentNode === target && sameNode(match, desired)) {
         target.insertBefore(match, current)
         current = match

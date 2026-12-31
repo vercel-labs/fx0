@@ -1354,10 +1354,11 @@ export async function projectEvents(
 
 // Every finished turn's history work still waiting, oldest turn first.
 export async function readTurnWork(sessionId: string): Promise<TurnWork[]> {
-  const [work, designs] = await Promise.all([
-    redis().hgetall<Record<string, unknown>>(key(sessionId, 'turn-work')),
-    redis().hgetall<Record<string, unknown>>(key(sessionId, 'turn-designs')),
-  ])
+  const [work, designs] = await redis()
+    .pipeline()
+    .hgetall<Record<string, unknown>>(key(sessionId, 'turn-work'))
+    .hgetall<Record<string, unknown>>(key(sessionId, 'turn-designs'))
+    .exec<[Record<string, unknown> | null, Record<string, unknown> | null]>()
   const byTurn = new Map<number, TurnWork>()
   for (const value of Object.values(work ?? {})) {
     const item = parseJson<TurnWork>(value)

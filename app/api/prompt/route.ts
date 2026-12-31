@@ -109,7 +109,7 @@ export const POST = withPromptRoute(async (request, context) => {
   }
   const author = (user.name || user.email || user.id).slice(0, 24)
   const clientId = typeof body?.clientId === 'string' ? body.clientId.slice(0, 40) : undefined
-  let submitted: { id: number; seq: number; trialChat: boolean; rejected?: boolean }
+  let submitted: { id: number; seq: number; trialChat: boolean; rejected?: boolean; libfxSessionId?: string }
   let activated: SessionRouteContext
   const checked = performance.now()
   let activatedAt = checked
@@ -152,7 +152,7 @@ export const POST = withPromptRoute(async (request, context) => {
       after(() => confirmation)
     }
   }
-  const { id, seq } = submitted
+  const { id, seq, libfxSessionId } = submitted
   const { host, id: sessionId, created } = activated
   // Where a prompt's time goes before it is acknowledged, after sign-in.
   log(sessionId, 'prompt:route', {
@@ -164,7 +164,8 @@ export const POST = withPromptRoute(async (request, context) => {
 
   // libfx runs the turn elsewhere; this function copies its stream into the
   // transcript until the chat goes idle, even after the client disconnects.
-  after(() => followChat(host))
+  // Keep a short 2s idle tail after done instead of pinning the function for 20s.
+  after(() => followChat(host, { libfxSessionId, idleMs: 2_000 }))
   // One activity write per admitted prompt, outside its acknowledgement path.
   // Completed turns also update this row through the durable history writer.
   const activityUpdate = touchOwnedSession(user.id, sessionId, text, Date.now()).catch(() => {
@@ -183,7 +184,7 @@ export const POST = withPromptRoute(async (request, context) => {
     afterSeq: typeof body.afterSeq === 'number' && Number.isSafeInteger(body.afterSeq) && body.afterSeq >= 0
       ? Math.min(body.afterSeq, Math.max(0, seq - 1))
       : Math.max(0, seq - 1),
-    wake: () => void followChat(host),
+    wake: () => void followChat(host, { libfxSessionId }),
     closeWhen(item) {
       if (item.type === 'status' && item.id === id && item.turnId != null) doneId = item.turnId
       return (

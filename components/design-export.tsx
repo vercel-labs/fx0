@@ -1,6 +1,6 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { memo, useRef, useState } from 'react'
 import { AuthRouteError, fetchUi } from './auth-ui'
 import { IconCheck, IconCopy, IconShare } from './geist-icons'
 import { Button } from './ui/button'
@@ -27,7 +27,7 @@ export const DROP_URL = 'https://vercel.com/drop'
 // Copies, downloads or hands to Vercel Drop the design the preview shows: a past
 // version when one is pinned (`revision`), else the latest (`latest`, which also keys
 // the cached HTML).
-export default function DesignExport({
+export default memo(function DesignExport({
   sessionId,
   revision,
   latest,
@@ -181,4 +181,4 @@ export default function DesignExport({
       </PopoverContent>
     </Popover>
   )
-}
+})
