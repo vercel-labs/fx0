@@ -317,11 +317,12 @@ export async function submitPrompt(
     }
     log(host.id, 'prompt:stages', { id, path: prompted ? 'prompt' : 'steer', ...stages.done() })
   } catch (error) {
-    log(host.id, 'prompt:rejected', { id, error: errorText(error) })
+    const reason = errorText(error).replace(/, command was:[\s\S]*$/, '')
+    log(host.id, 'prompt:rejected', { id, error: reason })
     // A turn already admitted must not go on naming images that were never stored.
     if (accepted) await accepted.cancel().catch(() => {})
     else rejected = true
-    const text = accepted ? 'The attached images could not be stored. Send the message again.' : `prompt rejected: ${errorText(error)}`
+    const text = accepted ? 'The attached images could not be stored. Send the message again.' : `prompt rejected: ${reason}`
     await emit(host, { type: 'error', id, turnId: id, text })
   }
   return { id, seq: submitted.event.seq ?? 0, trialChat: submitted.trialChat, ...(rejected ? { rejected: true } : {}) }
@@ -386,12 +387,13 @@ async function askUser(host: SessionState, turnId: number, questions: AskQuestio
     wake?.()
   }
   const onAbort = () => { wake?.() }
-  let waiters = questionWaiters.get(channel)
-  if (!waiters) questionWaiters.set(channel, waiters = new Set())
-  waiters.add(onWake)
-  signal.addEventListener('abort', onAbort, { once: true })
-  const deadline = Date.now() + QUESTION_WAIT_MS
+  let waiters: Set<() => void> | undefined
   try {
+    waiters = questionWaiters.get(channel)
+    if (!waiters) questionWaiters.set(channel, waiters = new Set())
+    waiters.add(onWake)
+    signal.addEventListener('abort', onAbort, { once: true })
+    const deadline = Date.now() + QUESTION_WAIT_MS
     while (!signal.aborted && Date.now() < deadline) {
       notified = false
       const answers = await takeAnswer(host.id, qid)
@@ -413,8 +415,8 @@ async function askUser(host: SessionState, turnId: number, questions: AskQuestio
       })
     }
   } finally {
-    waiters.delete(onWake)
-    if (!waiters.size) questionWaiters.delete(channel)
+    waiters?.delete(onWake)
+    if (waiters && !waiters.size) questionWaiters.delete(channel)
     signal.removeEventListener('abort', onAbort)
   }
   // An answer accepted as the wait ended still counts.

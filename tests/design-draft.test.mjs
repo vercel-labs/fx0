@@ -138,10 +138,15 @@ test('evalScript caches via EVALSHA with NOSCRIPT fallback and readDraft/emitLiv
     return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })
   })
 
-  // Default redis() attaches an AbortSignal timeout and evalScript falls back once on NOSCRIPT.
+  // Default redis() attaches an AbortSignal timeout and evalScript falls back once on anchored NOSCRIPT.
+  const expectedSha = createHash('sha1').update('return 42').digest('hex')
   assert.equal(await evalScript('return 42', ['k1'], [], redis()), 42)
   assert.equal(await evalScript('return 42', ['k1'], [], redis()), 42)
-  assert.deepEqual(commands.slice(0, 3).map((c) => c[0]), ['evalsha', 'eval', 'evalsha'])
+  assert.deepEqual(commands.slice(0, 3).map((c) => [c[0], c[1]]), [
+    ['evalsha', expectedSha],
+    ['eval', 'return 42'],
+    ['evalsha', expectedSha],
+  ])
   assert.ok(signals.every((s) => s instanceof AbortSignal && !s.aborted))
 
   // readDraft sends closed='1' and treats integer 1 as unchanged (null) without JSON.parse.
@@ -165,6 +170,80 @@ test('evalScript caches via EVALSHA with NOSCRIPT fallback and readDraft/emitLiv
   assert.equal(live[0].artifactRevision, 0)
   assert.equal(live[0].draftOffset, 0)
   assert.equal(live[0].delta, '<div>ok</div>')
+})
+
+test('evalScript retries only anchored NOSCRIPT and not <noscript> in HTTP 500 or JSON parse errors', async t => {
+  const { createHash } = await import('node:crypto')
+  const { Redis } = await import('@upstash/redis')
+  const { evalScript } = await import('../lib/journal.ts')
+  const target = new Redis({ url: 'https://redis.invalid', token: 'test-token', retry: false })
+  const source = 'return ARGV[1]'
+  const expectedSha = createHash('sha1').update(source).digest('hex')
+
+  // HTTP 500 UpstashError echoing `<noscript>` in `command was: [...]` must not retry with EVAL.
+  const commands = []
+  let nextResponse = () => new Response(JSON.stringify({ error: 'ERR internal' }), {
+    status: 500,
+    headers: { 'content-type': 'application/json' },
+  })
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const parsed = JSON.parse(init.body)
+    const pipelined = String(url).endsWith('/pipeline') || String(url).endsWith('/multi-exec')
+    commands.push(...(pipelined ? parsed : [parsed]))
+    return nextResponse()
+  })
+  await assert.rejects(
+    evalScript(source, ['k1'], ['<noscript>'], target),
+    (err) => err.name === 'UpstashError' && err.message.includes('command was:') && err.message.includes('<noscript>'),
+  )
+  assert.deepEqual(commands.map((c) => [c[0], c[1]]), [['evalsha', expectedSha]])
+
+  // UpstashJSONParseError containing `<noscript>` (including HTML 500 bodies) must not retry with EVAL.
+  commands.length = 0
+  nextResponse = () => new Response('<html><noscript>gateway error</noscript></html>', {
+    status: 500,
+    headers: { 'content-type': 'text/html' },
+  })
+  await assert.rejects(
+    evalScript(source, ['k1'], ['<noscript>'], target),
+    (err) => err.name === 'UpstashJSONParseError' && err.message.includes('<noscript>'),
+  )
+  assert.deepEqual(commands.map((c) => c[0]), ['evalsha'])
+
+  // Auto-pipelined `Command failed: NOSCRIPT ...` falls back to EVAL; unanchored or parse errors do not.
+  let evalCalls = 0
+  const prefixedTarget = {
+    evalsha: async (sha) => {
+      assert.equal(sha, expectedSha)
+      throw new Error('Command failed: NOSCRIPT No matching script. Please use EVAL.')
+    },
+    eval: async (script) => {
+      evalCalls += 1
+      assert.equal(script, source)
+      return 'ok'
+    },
+  }
+  assert.equal(await evalScript(source, ['k1'], ['a'], prefixedTarget), 'ok')
+  assert.equal(evalCalls, 1)
+
+  const fakeParseError = Object.assign(new Error('NOSCRIPT fake parse error'), { name: 'UpstashJSONParseError' })
+  for (const err of [
+    new Error('ERR boom, command was: ["<noscript>"]'),
+    fakeParseError,
+  ]) {
+    let retried = false
+    await assert.rejects(
+      evalScript(source, ['k1'], ['a'], {
+        evalsha: async () => { throw err },
+        eval: async () => { retried = true; return 'nope' },
+      }),
+      (caught) => caught === err,
+    )
+    assert.equal(retried, false)
+  }
+
+  // Minimal test doubles without evalsha fall back directly to eval.
+  assert.equal(await evalScript(source, ['k1'], ['a'], { eval: async (s) => `direct:${s}` }), `direct:${source}`)
 })
 
 test('prompt diagnostics bind a durable turn, not a later queued message', () => {

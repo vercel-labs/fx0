@@ -28,8 +28,9 @@ function redisConfig(): { url: string; token: string } {
   return { url, token }
 }
 
-// Bounded per-command timeout on the default non-blocking client so a hung HTTP
-// call cannot stall an SSE stream or handler; BLPOP uses raw fetch below.
+// Per-HTTP-request deadline on the default non-blocking client, shared across
+// @upstash/redis's default retries (not per-attempt), so a hung call cannot
+// stall an SSE stream or handler; BLPOP uses raw fetch below.
 const REDIS_TIMEOUT_MS = 8_000
 
 export function redis(): Redis {
@@ -42,22 +43,34 @@ export function redis(): Redis {
   return client
 }
 
-const scriptCache = new WeakMap<Redis, Map<string, ReturnType<Redis['createScript']>>>()
+const shaCache = new Map<string, string>()
+const NOSCRIPT_ERROR = /^(?:Command failed:\s*)?NOSCRIPT\b/
 
-// Cache Lua scripts via EVALSHA (with automatic NOSCRIPT -> EVAL fallback in
-// @upstash/redis). Falls back to eval() for minimal test doubles without createScript.
-export function evalScript<T>(
+// Cache Lua script SHA-1 digests and run via EVALSHA, falling back to EVAL only
+// on an anchored Redis NOSCRIPT error. Avoids @upstash/redis Script.exec's
+// unanchored `.includes('noscript')`, which can spuriously retry non-idempotent
+// scripts when a co-batched error echoes `<noscript>`. Falls back to eval() for
+// minimal test doubles without evalsha.
+export async function evalScript<T>(
   source: string,
   keys: string[],
   args: string[],
   target: Redis = redis(),
 ): Promise<T> {
-  if (typeof target.createScript !== 'function') return target.eval<string[], T>(source, keys, args)
-  let cache = scriptCache.get(target)
-  if (!cache) scriptCache.set(target, cache = new Map())
-  let script = cache.get(source)
-  if (!script) cache.set(source, script = target.createScript(source))
-  return script.exec(keys, args) as Promise<T>
+  if (typeof target.evalsha !== 'function') return target.eval<string[], T>(source, keys, args)
+  let sha = shaCache.get(source)
+  if (!sha) {
+    sha = createHash('sha1').update(source).digest('hex')
+    shaCache.set(source, sha)
+  }
+  try {
+    return await target.evalsha<string[], T>(sha, keys, args)
+  } catch (error) {
+    if (error instanceof Error && error.name !== 'UpstashJSONParseError' && NOSCRIPT_ERROR.test(error.message)) {
+      return target.eval<string[], T>(source, keys, args)
+    }
+    throw error
+  }
 }
 
 // Bounded read client for streaming tail reads so a stalled Upstash response
