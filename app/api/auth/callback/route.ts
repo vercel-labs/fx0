@@ -6,10 +6,11 @@ import { getGrantedTeam, publicUser, type TeamProbe } from '@/lib/auth'
 import { logTag } from '@/lib/auth-crypto'
 import { getSessionOptions, sealSessionCookie, selectorCookie, type SessionData } from '@/lib/secure-session'
 import { signedInHintCookie, signOutPendingCookie } from '@/lib/session-cookies'
+import { verifyVercelIdToken } from '@/lib/auth-oidc'
 import { GUEST_COOKIE, readGuestSession } from '@/lib/trial'
 import {
   logAuth, logAuthFailure, requestOrigin, SIGN_IN_UNAVAILABLE_PATH, FLOW_COOKIE_NAME, FLOW_COOKIE_OPTIONS, FLOW_TTL_SECONDS, TOKEN_ENDPOINT,
-  isLoginId, SESSION_COOKIE_NAME, validOAuthFlow, validOAuthTokens, verifyVercelIdToken, type OAuthFlow,
+  isLoginId, SESSION_COOKIE_NAME, validOAuthFlow, validOAuthTokens, type OAuthFlow,
 } from '@/lib/auth-protocol'
 
 export async function GET(request: NextRequest) {

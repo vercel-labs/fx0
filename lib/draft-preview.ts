@@ -1,11 +1,18 @@
 const DRAFT_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; base-uri 'none'; form-action 'none'"
 export const EMPTY_DRAFT_DOCUMENT = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${DRAFT_CSP}"><meta name="color-scheme" content="light dark"></head><body></body></html>`
 
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
+const BLOCKED_SELECTOR = 'meta,base,script,noscript,template,iframe,frame,object,embed,form,animate,set,animateMotion,animateTransform'
+const SHADOWROOT_ATTRIBUTE = /^shadowroot/i
+const CLOSE_SCRIPT = /<\/script/gi
+const CLOSE_STYLE = /<\/style/gi
+const DATA_URL = /^data:/i
+const DATA_IMAGE_URL = /^data:image\//i
+
 // A template parses inertly but drops html/body wrappers. Capture their opening
 // attributes separately, respecting quoted '>' and skipping raw script/style text.
 function rootAttributes(html: string): Map<string, string> {
   const roots = new Map<string, string>()
-  const lower = html.toLowerCase()
   const tags = /<!--[\s\S]*?(?:-->|$)|<([a-z][a-z0-9:-]*)\b/gi
   for (let match; (match = tags.exec(html));) {
     if (!match[1]) continue
@@ -19,10 +26,15 @@ function rootAttributes(html: string): Map<string, string> {
     }
     if (end === html.length) break
     const name = match[1].toLowerCase()
-    if ((name === 'html' || name === 'body') && !roots.has(name)) roots.set(name, html.slice(tags.lastIndex, end))
+    if ((name === 'html' || name === 'body') && !roots.has(name)) {
+      roots.set(name, html.slice(tags.lastIndex, end))
+      if (roots.size === 2) break
+    }
     if (name === 'script' || name === 'style') {
-      const closing = lower.indexOf(`</${name}`, end + 1)
-      tags.lastIndex = closing < 0 ? html.length : closing
+      const closePattern = name === 'script' ? CLOSE_SCRIPT : CLOSE_STYLE
+      closePattern.lastIndex = end + 1
+      const closing = closePattern.exec(html)
+      tags.lastIndex = closing ? closing.index : html.length
     } else tags.lastIndex = end + 1
   }
   return roots
@@ -32,35 +44,64 @@ function rootAttributes(html: string): Map<string, string> {
 // published design embeds the real one, never the browser's broken-image icon.
 const DRAFT_IMAGE_PLACEHOLDER = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="100%" height="100%" fill="#808080" fill-opacity="0.15"/></svg>')}`
 
+function getDocumentElement(doc: Document): HTMLElement {
+  return Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement')!.get!.call(doc) as HTMLElement
+}
+
+function getDocumentHead(doc: Document): HTMLHeadElement | null {
+  return Object.getOwnPropertyDescriptor(Document.prototype, 'head')!.get!.call(doc) as HTMLHeadElement | null
+}
+
+function getDocumentBody(doc: Document): HTMLElement | null {
+  return Object.getOwnPropertyDescriptor(Document.prototype, 'body')!.get!.call(doc) as HTMLElement | null
+}
+
+function createDocElement<K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K): HTMLElementTagNameMap[K] {
+  return Document.prototype.createElement.call(doc, tag) as HTMLElementTagNameMap[K]
+}
+
 function clean(element: Element) {
   const image = element.localName === 'img'
   for (const attribute of [...element.attributes]) {
     const name = attribute.name.toLowerCase()
     const value = attribute.value.trim()
-    if (name.startsWith('on') || name === 'target' || name === 'srcdoc' || name === 'srcset' ||
-      (['src', 'poster', 'background'].includes(name) && !/^data:/i.test(value)) ||
-      ((name === 'href' || name === 'xlink:href') && !value.startsWith('#') && !(element.localName === 'image' && /^data:image\//i.test(value)))) {
+    if (name.startsWith('on') || SHADOWROOT_ATTRIBUTE.test(attribute.name) || (image && name === 'name') ||
+      name === 'target' || name === 'srcdoc' || name === 'srcset' ||
+      ((name === 'src' || name === 'poster' || name === 'background') && !DATA_URL.test(value)) ||
+      ((name === 'href' || name === 'xlink:href') && !value.startsWith('#') && !(element.localName === 'image' && DATA_IMAGE_URL.test(value)))) {
       element.removeAttribute(attribute.name)
     }
   }
   if (image && !element.hasAttribute('src')) element.setAttribute('src', DRAFT_IMAGE_PLACEHOLDER)
 }
 
-/** Model markup cannot execute scripts or fetch resources while being cleaned. */
-export function draftDocument(html: string): string {
-  const template = document.createElement('template')
+function cleanRootAttributes(raw: string | undefined): Element | null {
+  if (!raw || !raw.trim()) return null
+  const wrapper = createDocElement(document, 'template')
+  wrapper.innerHTML = `<div ${raw}></div>`
+  const element = wrapper.content.firstElementChild!
+  clean(element)
+  return element.attributes.length ? element : null
+}
+
+function prepareDraft(html: string) {
+  const template = createDocElement(document, 'template')
   template.innerHTML = html
-  for (const node of template.content.querySelectorAll('meta,base,script,noscript,iframe,frame,object,embed,form,animate,set,animateMotion,animateTransform')) node.remove()
+  for (const node of template.content.querySelectorAll(BLOCKED_SELECTOR)) node.remove()
   for (const node of template.content.querySelectorAll('*')) clean(node)
   const roots = rootAttributes(html)
-  const attributes = (name: string) => {
-    const wrapper = document.createElement('template')
-    wrapper.innerHTML = `<div ${roots.get(name) ?? ''}></div>`
-    const element = wrapper.content.firstElementChild!
-    clean(element)
-    return [...element.attributes].map(attribute => ` ${attribute.name}="${attribute.value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}"`).join('')
-  }
-  return `<!doctype html><html${attributes('html')}><head><meta http-equiv="Content-Security-Policy" content="${DRAFT_CSP}"><meta name="color-scheme" content="light dark"></head><body${attributes('body')}>${template.innerHTML}</body></html>`
+  return { template, htmlAttrs: cleanRootAttributes(roots.get('html')), bodyAttrs: cleanRootAttributes(roots.get('body')) }
+}
+
+function serializeAttributes(element: Element | null): string {
+  if (!element) return ''
+  return [...element.attributes].map(attribute => ` ${attribute.name}="${attribute.value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}"`).join('')
+}
+
+/** Model markup cannot execute scripts or fetch resources while being cleaned. */
+export function draftDocument(html: string): string {
+  const { template, htmlAttrs, bodyAttrs } = prepareDraft(html)
+  return `<!doctype html><html${serializeAttributes(htmlAttrs)}><head><meta http-equiv="Content-Security-Policy" content="${DRAFT_CSP}"><meta name="color-scheme" content="light dark"></head><body${serializeAttributes(bodyAttrs)}>${template.innerHTML}</body></html>`
 }
 
 function sameNode(a: Node, b: Node): boolean {
@@ -70,21 +111,24 @@ function sameNode(a: Node, b: Node): boolean {
   return left.namespaceURI === right.namespaceURI && left.localName === right.localName && left.id === right.id
 }
 
-function patchNode(target: Node, source: Node) {
-  if (target.nodeType !== 1) {
-    if (target.nodeValue !== source.nodeValue) target.nodeValue = source.nodeValue
-    return
-  }
-  const element = target as Element, next = source as Element
+function syncAttributes(element: Element, next: Element | null) {
   for (const attr of [...element.attributes]) {
-    if (!next.hasAttributeNS(attr.namespaceURI, attr.localName)) element.removeAttributeNS(attr.namespaceURI, attr.localName)
+    if (!next?.hasAttributeNS(attr.namespaceURI, attr.localName)) element.removeAttributeNS(attr.namespaceURI, attr.localName)
   }
+  if (!next) return
   for (const attr of [...next.attributes]) {
     if (element.getAttributeNS(attr.namespaceURI, attr.localName) !== attr.value) {
       element.setAttributeNS(attr.namespaceURI, attr.name, attr.value)
     }
   }
-  const keyed = new Map([...element.children].filter(child => child.id).map(child => [child.id, child]))
+}
+
+function patchChildren(target: Node, source: Node) {
+  const owner = target.ownerDocument!
+  const keyed = new Map<string, Element>()
+  for (let child = target.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1 && (child as Element).id) keyed.set((child as Element).id, child as Element)
+  }
   let current = target.firstChild
   for (const desired of [...source.childNodes]) {
     if (!current || !sameNode(current, desired)) {
@@ -93,7 +137,7 @@ function patchNode(target: Node, source: Node) {
         target.insertBefore(match, current)
         current = match
       } else {
-        target.insertBefore(target.ownerDocument!.importNode(desired, true), current)
+        target.insertBefore(Document.prototype.importNode.call(owner, desired, true), current)
         continue
       }
     }
@@ -107,9 +151,63 @@ function patchNode(target: Node, source: Node) {
   }
 }
 
+function patchNode(target: Node, source: Node) {
+  if (target.nodeType !== 1) {
+    if (target.nodeValue !== source.nodeValue) target.nodeValue = source.nodeValue
+    return
+  }
+  syncAttributes(target as Element, source as Element)
+  patchChildren(target, source)
+}
+
+function isExpectedDraftHead(head: HTMLHeadElement): boolean {
+  if (head.namespaceURI !== HTML_NS || head.localName !== 'head' || head.attributes.length !== 0 || head.childNodes.length !== 2) return false
+  const first = head.childNodes[0] as Element
+  const second = head.childNodes[1] as Element
+  return first.nodeType === 1 && first.namespaceURI === HTML_NS && first.localName === 'meta' && first.attributes.length === 2 &&
+    first.getAttribute('http-equiv') === 'Content-Security-Policy' && first.getAttribute('content') === DRAFT_CSP &&
+    second.nodeType === 1 && second.namespaceURI === HTML_NS && second.localName === 'meta' && second.attributes.length === 2 &&
+    second.getAttribute('name') === 'color-scheme' && second.getAttribute('content') === 'light dark'
+}
+
+function ensureDraftHead(target: Document, root: HTMLElement): HTMLHeadElement {
+  let head = getDocumentHead(target)
+  if (!head || head.namespaceURI !== HTML_NS || head.localName !== 'head' || head.parentNode !== root) {
+    head = createDocElement(target, 'head')
+    root.insertBefore(head, root.firstChild)
+  }
+  if (!isExpectedDraftHead(head)) {
+    syncAttributes(head, null)
+    const csp = createDocElement(target, 'meta')
+    csp.setAttribute('http-equiv', 'Content-Security-Policy')
+    csp.setAttribute('content', DRAFT_CSP)
+    const scheme = createDocElement(target, 'meta')
+    scheme.setAttribute('name', 'color-scheme')
+    scheme.setAttribute('content', 'light dark')
+    head.replaceChildren(csp, scheme)
+  }
+  return head
+}
+
 // Only sanitized, scriptless markup enters the existing sandboxed document.
 // Unchanged elements, styles, scroll position and the browsing context survive.
 export function patchDraftDocument(target: Document, html: string): void {
-  const source = new DOMParser().parseFromString(draftDocument(html), 'text/html')
-  patchNode(target.documentElement, source.documentElement)
+  const { template, htmlAttrs, bodyAttrs } = prepareDraft(html)
+  const root = getDocumentElement(target)
+  syncAttributes(root, htmlAttrs)
+  const head = ensureDraftHead(target, root)
+  const rawBody = getDocumentBody(target)
+  let body = rawBody?.namespaceURI === HTML_NS && rawBody.localName === 'body' && rawBody.parentNode === root ? rawBody : null
+  if (!body) {
+    body = createDocElement(target, 'body')
+    root.appendChild(body)
+  }
+  for (let child = root.firstChild; child;) {
+    const next = child.nextSibling
+    if (child !== head && child !== body) root.removeChild(child)
+    child = next
+  }
+  if (head.nextSibling !== body) root.insertBefore(body, head.nextSibling)
+  syncAttributes(body, bodyAttrs)
+  patchChildren(body, template.content)
 }

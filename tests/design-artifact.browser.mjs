@@ -448,3 +448,78 @@ document.body.append(frame)
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('in Chrome, draft sanitizer strips nested shadowroot templates and resists img DOM clobbering', async () => {
+  assert.ok(existsSync(CHROME), `Chrome not found at ${CHROME}; set CHROME_PATH`)
+  const { stripTypeScriptTypes } = await import('node:module')
+  const source = await (await import('node:fs/promises')).readFile(new URL('../lib/draft-preview.ts', import.meta.url), 'utf8')
+  const cleaner = stripTypeScriptTypes(source).replace(/^export /gm, '')
+  const hostile = `<!doctype html><html shadowrootmode="open"><head></head><body>
+<div><template shadowrootmode="open"><template shadowrootmode="open"><script>window.__pwned=1</script><p>secret</p></template></template></div>
+<div id="host" shadowrootmode="open" shadowrootdelegatesfocus="">ok</div>
+<img id="clobber-head" name="head" src="data:image/png;base64,${PIXEL}">
+<img id="clobber-body" name="body" src="data:image/png;base64,${PIXEL}">
+<img id="clobber-create" name="createElement" src="data:image/png;base64,${PIXEL}">
+</body></html>`
+  const dir = await mkdtemp(join(tmpdir(), 'fx0-draft-sec-'))
+  try {
+    const file = join(dir, 'page.html')
+    const hostileJson = JSON.stringify(hostile).replaceAll('<', '\\u003c')
+    await writeFile(file, `<!doctype html><html><head><title>draft-sec</title></head><body><pre id="out">{}</pre><script>${cleaner}
+try {
+const hostile = ${hostileJson}
+const serialized = draftDocument(hostile)
+const frame = document.createElement('iframe')
+frame.srcdoc = '<!doctype html><html><head></head><body><img name="head"><img name="body"><img name="createElement"><img name="importNode"></body></html>'
+frame.onload = () => {
+  try {
+  const doc = frame.contentDocument
+  const clobberedBefore = doc.head?.tagName === 'IMG'
+  patchDraftDocument(doc, hostile)
+  const realHead = Object.getOwnPropertyDescriptor(Document.prototype, 'head').get.call(doc)
+  const realBody = Object.getOwnPropertyDescriptor(Document.prototype, 'body').get.call(doc)
+  const host = doc.getElementById('host')
+  const out = {
+    serializedHasTemplate: /<template/i.test(serialized),
+    serializedHasShadowroot: /shadowroot/i.test(serialized),
+    serializedHasImgName: /name="head"/i.test(serialized),
+    clobberedBefore,
+    headTag: realHead?.tagName,
+    headCsp: realHead?.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content')?.includes("script-src 'none'"),
+    headMetaCount: realHead?.childNodes.length,
+    templateCount: doc.querySelectorAll('template').length,
+    hostHasShadowroot: host?.hasAttribute('shadowrootmode') || host?.hasAttribute('shadowrootdelegatesfocus'),
+    hostShadowRoot: Boolean(host?.shadowRoot),
+    clobberImgHasName: doc.getElementById('clobber-head')?.hasAttribute('name') || doc.getElementById('clobber-body')?.hasAttribute('name') || doc.getElementById('clobber-create')?.hasAttribute('name'),
+    clobberedAfter: doc.head?.tagName === 'IMG',
+    bodyText: realBody?.textContent?.trim(),
+  }
+  document.getElementById('out').textContent = JSON.stringify(out)
+  } catch (err) { document.getElementById('out').textContent = JSON.stringify({ error: String(err) }) }
+}
+document.body.append(frame)
+} catch (err) { document.getElementById('out').textContent = JSON.stringify({ error: String(err) }) }
+</script></body></html>`)
+    const { stdout } = await promisify(execFile)(CHROME, [
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+      `--user-data-dir=${join(dir, 'profile')}`, '--virtual-time-budget=3000', '--dump-dom', pathToFileURL(file).href,
+    ], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 })
+    assert.deepEqual(JSON.parse(stdout.match(/<pre id="out">([^<]*)<\/pre>/)[1]), {
+      serializedHasTemplate: false,
+      serializedHasShadowroot: false,
+      serializedHasImgName: false,
+      clobberedBefore: true,
+      headTag: 'HEAD',
+      headCsp: true,
+      headMetaCount: 2,
+      templateCount: 0,
+      hostHasShadowroot: false,
+      hostShadowRoot: false,
+      clobberImgHasName: false,
+      clobberedAfter: false,
+      bodyText: 'ok',
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

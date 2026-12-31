@@ -5,7 +5,7 @@ import { removeOwnedSession } from '../../../lib/accounts'
 import { forgetSessionOwner, withSessionRoute } from '../../../lib/route-auth'
 import { after } from 'next/server.js'
 
-export const maxDuration = 300
+export const maxDuration = 800
 
 export const GET = withSessionRoute(async (_request, { id }) => {
   return Response.json(await readTranscript(id, after))

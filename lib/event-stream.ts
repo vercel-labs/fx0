@@ -49,6 +49,7 @@ export function createSessionEventStream(sessionId: string, options: EventStream
   let onLive: ((item: StreamItem) => void) | null = null
   let onAbort: (() => void) | null = null
   let draftCursor: DraftCursor | undefined
+  let draftBytes = 0
   let running = options.initialRunning === true
   let sawTerminal = false
   let activeTurnId: number | null = null
@@ -145,15 +146,23 @@ export function createSessionEventStream(sessionId: string, options: EventStream
         }
         return false
       }
-      const deliverDraft = (draft: Awaited<ReturnType<typeof readDraft>>) => {
+      const deliverDraft = (draft: Awaited<ReturnType<typeof readDraft>>, source: 'local' | 'poll' = 'poll') => {
         if (!draft || stopped) return
+        if (draftCursor) {
+          if (draft.cursor.revision < draftCursor.revision) return
+          if (
+            draft.cursor.id === draftCursor.id &&
+            (draftCursor.closed || (!draft.cursor.closed && draft.cursor.count <= draftCursor.count))
+          ) return
+        }
         draftCursor = draft.cursor
+        draftBytes = draft.item.draftClosed ? 0 : (draft.item.draftOffset ?? 0) + (draft.item.delta?.length ?? 0)
         if (!draft.item.draftClosed && !running) {
           running = true
           sawTerminal = false
           shortenPoll()
         }
-        deliver(draft.item, 'poll')
+        deliver(draft.item, source)
       }
       // A failed journal read ends the stream with an error line, unless the stream
       // already ended while the read was pending: the client left, or a terminal
@@ -256,9 +265,41 @@ export function createSessionEventStream(sessionId: string, options: EventStream
         }
       }
       localEvents.on(sessionId, onLocal)
-      // A local draft write wakes only the draft reader; no wasted journal LRANGE.
+      // Deliver contiguous same-process draft chunks directly without an extra Redis read;
+      // fall back to readDraft on empty pings, gaps, or while a journal poll is in flight.
       onLive = (item) => {
-        if (!stopped && item.type === 'design_draft') startDraftRead()
+        if (stopped || item.type !== 'design_draft') return
+        if (
+          !pollingEvents &&
+          !item.draftClosed &&
+          typeof item.draftId === 'string' &&
+          typeof item.draftRevision === 'number' &&
+          typeof item.turnId === 'number' &&
+          typeof item.artifactRevision === 'number' &&
+          typeof item.draftOffset === 'number' &&
+          typeof item.delta === 'string'
+        ) {
+          const same = draftCursor?.id === item.draftId && !draftCursor.closed
+          if (same && item.draftOffset + item.delta.length <= draftBytes) return
+          const contiguous = same
+            ? item.draftOffset === draftBytes
+            : item.draftOffset === 0 && (!draftCursor || item.draftRevision > draftCursor.revision)
+          if (contiguous) {
+            deliverDraft({
+              cursor: {
+                id: item.draftId,
+                count: same ? draftCursor!.count + 1 : 1,
+                closed: false,
+                revision: item.draftRevision,
+                turnId: item.turnId,
+                base: item.artifactRevision,
+              },
+              item,
+            }, 'local')
+            return
+          }
+        }
+        startDraftRead()
       }
       localEvents.on(`${sessionId}:live`, onLive)
       if (options.signal) {
@@ -281,7 +322,12 @@ export function createSessionEventStream(sessionId: string, options: EventStream
         options.wake()
         wakeTimer = setInterval(options.wake, 5_000)
       }
-      if (options.maxLifetimeMs) lifetimeTimer = setTimeout(close, options.maxLifetimeMs)
+      if (options.maxLifetimeMs) {
+        lifetimeTimer = setTimeout(() => {
+          send(': rotate\n\n')
+          close()
+        }, options.maxLifetimeMs)
+      }
     },
     cancel() {
       stopTimers()

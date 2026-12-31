@@ -47,6 +47,7 @@ const expectedLogTag = (kind, value, secret = process.env.SESSION_SECRET) => {
   return createHmac('sha256', key).update(kind).update('\0').update(value).digest('hex').slice(0, 24)
 }
 const protocol = await import('../lib/auth-protocol.ts')
+const { verifyVercelIdToken } = await import('../lib/auth-oidc.ts')
 const secure = await import('../lib/secure-session.ts')
 const auth = await import('../lib/auth.ts')
 const logoutCredentials = await import('../lib/turn-credential.ts')
@@ -1385,17 +1386,17 @@ test('jose verifies signature, issuer, audience, expiration and nonce before exp
     .setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).setIssuer('https://vercel.com')
     .setAudience('auth-test-client').setExpirationTime('5m').sign(key)
   const params = { clientId: 'auth-test-client', nonce: 'expected-nonce' }
-  assert.equal((await protocol.verifyVercelIdToken(await sign(), params, keys)).userId, 'stable-sub')
-  await assert.rejects(protocol.verifyVercelIdToken(await sign({ nonce: 'wrong' }), params, keys))
-  await assert.rejects(protocol.verifyVercelIdToken(await sign(), { ...params, clientId: 'wrong-client' }, keys))
+  assert.equal((await verifyVercelIdToken(await sign(), params, keys)).userId, 'stable-sub')
+  await assert.rejects(verifyVercelIdToken(await sign({ nonce: 'wrong' }), params, keys))
+  await assert.rejects(verifyVercelIdToken(await sign(), { ...params, clientId: 'wrong-client' }, keys))
   const wrongIssuer = await new SignJWT({ sub: 's', email: 'e', nonce: 'expected-nonce' }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
     .setIssuer('https://attacker.example').setAudience(params.clientId).setExpirationTime('5m').sign(pair.privateKey)
-  await assert.rejects(protocol.verifyVercelIdToken(wrongIssuer, params, keys))
+  await assert.rejects(verifyVercelIdToken(wrongIssuer, params, keys))
   const expired = await new SignJWT({ sub: 's', email: 'e', nonce: 'expected-nonce' }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
     .setIssuer('https://vercel.com').setAudience(params.clientId).setExpirationTime(Math.floor(Date.now() / 1000) - 1).sign(pair.privateKey)
-  await assert.rejects(protocol.verifyVercelIdToken(expired, params, keys))
-  await assert.rejects(protocol.verifyVercelIdToken(await sign({}, (await generateKeyPair('RS256')).privateKey), params, keys))
-  await assert.rejects(protocol.verifyVercelIdToken(await sign({ sub: '' }), params, keys))
+  await assert.rejects(verifyVercelIdToken(expired, params, keys))
+  await assert.rejects(verifyVercelIdToken(await sign({}, (await generateKeyPair('RS256')).privateKey), params, keys))
+  await assert.rejects(verifyVercelIdToken(await sign({ sub: '' }), params, keys))
 })
 
 test('team selection probes Gateway permissions, never returns unapproved membership or owner default', async (t) => {
