@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { designLinkUrl } from '../lib/design-link'
 import { EMPTY_DRAFT_DOCUMENT, patchDraftDocument } from '../lib/draft-preview'
 import { CAPTURE_PAINT_MS, CAPTURE_PREVIEW_START_MS, type CaptureFailure } from '../lib/capture-protocol'
@@ -39,12 +39,18 @@ type PreviewAttempt = {
   posted: { index: number; documentId: string; revision: number } | null
 }
 
+const previewEncoder = new TextEncoder()
+const MAX_SOURCE_HTML_BYTES = 512 * 1024
+const BODY_OPEN_RE = /<body[^>]*>/i
+const TAG_OPEN_RE = /<[a-z]/gi
+
 function isPreviewPayload(value: unknown): value is PreviewPayload {
   if (!value || typeof value !== 'object') return false
   const payload = value as Partial<PreviewPayload>
   return payload.protocol === PREVIEW_PROTOCOL && typeof payload.sessionId === 'string'
     && Number.isSafeInteger(payload.revision) && payload.revision! > 0
-    && typeof payload.sourceHtml === 'string' && new TextEncoder().encode(payload.sourceHtml).length <= 512 * 1024
+    && typeof payload.sourceHtml === 'string'
+    && (payload.sourceHtml.length * 3 <= MAX_SOURCE_HTML_BYTES || previewEncoder.encode(payload.sourceHtml).length <= MAX_SOURCE_HTML_BYTES)
     && typeof payload.renderHtml === 'string' && payload.renderHtml.length <= MAX_RENDER_HTML_LENGTH
     && Array.isArray(payload.images) && payload.images.length <= 12 && payload.images.every((image) => {
       if (image == null || typeof image.marker !== 'string' || !image.marker || image.marker.length > 256 || typeof image.src !== 'string') return false
@@ -55,7 +61,7 @@ function isPreviewPayload(value: unknown): value is PreviewPayload {
     })
 }
 
-export default function PreviewPane({
+const PreviewPane = memo(function PreviewPane({
   source,
   viewing,
   draft = null,
@@ -90,7 +96,7 @@ export default function PreviewPane({
   paintedCb.current = onPainted
   const interactedCb = useRef(onInteracted)
   interactedCb.current = onInteracted
-  const scope = JSON.stringify([source.sessionId, viewing, accessAllowed])
+  const scope = `${source.sessionId}\0${viewing ?? ''}\0${accessAllowed ? '1' : '0'}`
   const currentScope = useRef(scope)
   currentScope.current = scope
   const frames = useRef<(HTMLIFrameElement | null)[]>([null, null])
@@ -566,15 +572,18 @@ export default function PreviewPane({
       })
   }, [capture?.cid, current, slots, front, source.sessionId, source.revision, viewing, accessAllowed]) // eslint-disable-line react-hooks/exhaustive-deps
   const published = front != null
-  const [heldDraft, setHeldDraft] = useState<{ scope: string; html: string } | null>(null)
-  const liveDraft = accessAllowed && draft && renderable(draft) ? draft : null
-  useEffect(() => {
-    if (!accessAllowed || published) setHeldDraft(null)
-    else if (liveDraft) setHeldDraft({ scope, html: liveDraft })
-    else if (!draft && source.revision === 0) setHeldDraft(null)
-  }, [liveDraft, draft, published, scope, source.revision, accessAllowed])
+  const liveDraft = useMemo(() => (accessAllowed && draft && renderable(draft) ? draft : null), [accessAllowed, draft])
+  // Hold the last rendered draft synchronously in a ref until the published frame
+  // paints (or access/draft is cleared), avoiding both a second re-render per draft
+  // chunk and a 1-frame unmount flicker when setRevision(1) + setDraft(null) batch.
+  const lastLiveDraft = useRef<{ scope: string; html: string } | null>(null)
+  if (!accessAllowed || published || (!draft && source.revision === 0)) {
+    lastLiveDraft.current = null
+  } else if (liveDraft) {
+    lastLiveDraft.current = { scope, html: liveDraft }
+  }
   // Once published, never cover the live program with a scriptless draft photo.
-  const draftLayer = published ? null : liveDraft ?? (heldDraft?.scope === scope ? heldDraft.html : null)
+  const draftLayer = published ? null : liveDraft ?? (lastLiveDraft.current?.scope === scope ? lastLiveDraft.current.html : null)
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -633,7 +642,21 @@ export default function PreviewPane({
       <DesignLinkDialog url={linkRequest?.scope === scope ? linkRequest.url : null} onClose={closeLinkRequest} />
     </section>
   )
-}
+}, (previous, next) => (
+  previous.source.sessionId === next.source.sessionId &&
+  previous.source.revision === next.source.revision &&
+  previous.viewing === next.viewing &&
+  previous.draft === next.draft &&
+  previous.accessAllowed === next.accessAllowed &&
+  previous.intro === next.intro &&
+  previous.capture === next.capture &&
+  previous.onClose === next.onClose &&
+  previous.onCaptureDone === next.onCaptureDone &&
+  previous.onPainted === next.onPainted &&
+  previous.onInteracted === next.onInteracted
+))
+
+export default PreviewPane
 
 // The partial document renders with no scripts and a CSP that blocks every external
 // load. It is a picture of the design in progress; the published version, with its
@@ -643,8 +666,10 @@ export default function PreviewPane({
 // A cut that ends before any body content renders as a blank white page, so the
 // draft only takes over the screen once the body has started.
 function renderable(html: string): boolean {
-  const body = /<body[^>]*>/i.exec(html)
-  return body != null && /<[a-z]/i.test(html.slice(body.index + body[0].length))
+  const body = BODY_OPEN_RE.exec(html)
+  if (body == null) return false
+  TAG_OPEN_RE.lastIndex = body.index + body[0].length
+  return TAG_OPEN_RE.test(html)
 }
 
 // The front frame is on top. A loading frame sits underneath it, still painted; with
@@ -655,35 +680,57 @@ function frameLayer(isFront: boolean, hasFront: boolean): string {
 
 // The provisional picture keeps one scriptless document. Published interactive
 // artifacts still use the isolated, double-buffered slots above.
-function DraftPreview({ html }: { html: string }) {
+const DraftPreview = memo(function DraftPreview({ html }: { html: string }) {
   const frame = useRef<HTMLIFrameElement | null>(null)
   const ready = useRef(false)
+  const mounted = useRef(true)
   const [painted, setPainted] = useState(false)
+  const paintedRef = useRef(false)
   const latest = useRef(html)
   latest.current = html
   const lastPush = useRef(0)
   const pushed = useRef('')
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const raf = useRef<number | null>(null)
+
+  const commit = useCallback(() => {
+    raf.current = null
+    const doc = frame.current?.contentDocument
+    if (!doc || !ready.current || !mounted.current) return
+    patchDraftDocument(doc, latest.current)
+    pushed.current = latest.current
+    lastPush.current = Date.now()
+    if (!paintedRef.current) {
+      paintedRef.current = true
+      setPainted(true)
+    }
+  }, [])
 
   const schedule = useCallback(() => {
-    if (!ready.current || timer.current || latest.current === pushed.current) return
-    timer.current = setTimeout(() => {
+    if (!ready.current || timer.current || raf.current !== null || latest.current === pushed.current) return
+    const wait = Math.max(0, 150 - (Date.now() - lastPush.current))
+    const run = () => {
       timer.current = null
-      const doc = frame.current?.contentDocument
-      if (!doc || !ready.current) return
-      patchDraftDocument(doc, latest.current)
-      pushed.current = latest.current
-      lastPush.current = Date.now()
-      setPainted(true)
-    }, Math.max(0, 150 - (Date.now() - lastPush.current)))
-  }, [])
+      if (!ready.current || !mounted.current) return
+      if (typeof requestAnimationFrame === 'function') raf.current = requestAnimationFrame(commit)
+      else commit()
+    }
+    if (wait === 0) run()
+    else timer.current = setTimeout(run, wait)
+  }, [commit])
   useEffect(() => {
     schedule()
+  }, [html, schedule])
+  useEffect(() => {
+    mounted.current = true
     return () => {
+      mounted.current = false
       if (timer.current) clearTimeout(timer.current)
       timer.current = null
+      if (raf.current !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf.current)
+      raf.current = null
     }
-  }, [html, schedule])
+  }, [])
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -701,4 +748,4 @@ function DraftPreview({ html }: { html: string }) {
       />
     </div>
   )
-}
+})

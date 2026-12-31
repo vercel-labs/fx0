@@ -1,6 +1,6 @@
 'use client'
 
-import { useLayoutEffect, useRef, useState } from 'react'
+import { memo, useLayoutEffect, useRef, useState } from 'react'
 import {
   CAPTURE_BAILOUT,
   CAPTURE_FAILURES,
@@ -52,7 +52,7 @@ const captureUrl = (request: CaptureRequest, params: Record<string, string>) =>
 let runtimeSourcePromise: Promise<string | null> | null = null
 let shellPrefetched = false
 
-const CAPTURE_SHELL_URL = process.env.NEXT_PUBLIC_VERCEL_DEPLOYMENT_ID
+const CAPTURE_SHELL_URL = typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_VERCEL_DEPLOYMENT_ID
   ? `/api/capture-shell?v=${encodeURIComponent(process.env.NEXT_PUBLIC_VERCEL_DEPLOYMENT_ID)}`
   : '/api/capture-shell'
 
@@ -284,7 +284,7 @@ export function requestPreviewSnapshot(
 // pushed into the warm wrapper via fx0-preview-replace so DesignCapture skips a duplicate
 // /api/artifact-frame round trip. Kept inside the viewport (opacity 0, -z-10) because
 // Chrome stops rendering off-viewport cross-origin frames.
-export default function DesignCapture({
+export default memo(function DesignCapture({
   request,
   warmTarget,
   getPreviewFrame,
@@ -544,4 +544,4 @@ export default function DesignCapture({
       />
     </div>
   )
-}
+})

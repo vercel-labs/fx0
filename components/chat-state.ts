@@ -39,6 +39,18 @@ export type ThreadRow =
   // `writing`: the turn is live and its answer, rendered outside the group, is streaming.
   | { kind: 'activity'; key: string; entries: ChatEntry[]; state: TurnActivityState; writing: boolean }
 
+// Keep versioned artifact wrappers referentially stable so streaming deltas
+// do not invalidate React.memo on earlier ThreadEntry rows.
+const versionedArtifacts = new WeakMap<ChatEntry, { version: number; entry: ChatEntry }>()
+
+function withArtifactVersion(entry: ChatEntry, version: number): ChatEntry {
+  const cached = versionedArtifacts.get(entry)
+  if (cached && cached.version === version) return cached.entry
+  const wrapped = entry.version === version ? entry : { ...entry, version }
+  versionedArtifacts.set(entry, { version, entry: wrapped })
+  return wrapped
+}
+
 export function groupThreadEntries(entries: ChatEntry[], activeTurnId: number | null = null): ThreadRow[] {
   const stateByTurn = new Map<number, TurnActivityState>()
   for (const entry of entries) {
@@ -132,7 +144,7 @@ export function groupThreadEntries(entries: ChatEntry[], activeTurnId: number | 
     }
     if (activityEntries.has(entry) || hiddenArtifacts.has(entry)) continue
     const version = versionOf.get(entry)
-    rows.push({ kind: 'entry', key: entry.key, entry: version ? { ...entry, version } : entry, index })
+    rows.push({ kind: 'entry', key: entry.key, entry: version ? withArtifactVersion(entry, version) : entry, index })
   }
   return rows
 }

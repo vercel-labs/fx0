@@ -63,9 +63,11 @@ type CatalogEntry = { url: string; at: number; body: string; contentType: string
 // every caller; origin is pinned above and no auth headers are sent). Mirrors
 // app/api/models/route.ts's 5-minute TTL so new engines skip repeated fetches.
 let modelCatalogCaches = new WeakMap<typeof fetch, CatalogEntry>()
+let modelCatalogInFlight = new WeakMap<typeof fetch, Promise<{ entry?: CatalogEntry; status: number; statusText: string; contentType: string; body?: string | null; redirected?: boolean }>>()
 
 export function clearModelCatalogCache(): void {
   modelCatalogCaches = new WeakMap()
+  modelCatalogInFlight = new WeakMap()
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
@@ -131,35 +133,54 @@ export function htmlFieldExtractor(emit: (chunk: string) => void): (delta: strin
   let done = false
   const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' }
   return (delta) => {
-    if (done) return
+    if (done || !delta) return
     raw += delta
     if (pos < 0) {
       const start = /"html"\s*:\s*"/.exec(raw)
-      if (!start) return
+      if (!start) {
+        if (raw.length > 64) raw = raw.slice(-64)
+        return
+      }
       pos = start.index + start[0].length
     }
     let out = ''
+    let runStart = pos
     while (pos < raw.length) {
       const char = raw[pos]
       if (char === '"') {
+        if (pos > runStart) out += raw.slice(runStart, pos)
         done = true
         break
       }
       if (char !== '\\') {
-        out += char
         pos++
         continue
       }
-      if (pos + 1 >= raw.length) break
+      if (pos > runStart) out += raw.slice(runStart, pos)
+      if (pos + 1 >= raw.length) {
+        runStart = pos
+        break
+      }
       const next = raw[pos + 1]
       if (next === 'u') {
-        if (pos + 6 > raw.length) break
+        if (pos + 6 > raw.length) {
+          runStart = pos
+          break
+        }
         out += String.fromCharCode(parseInt(raw.slice(pos + 2, pos + 6), 16))
         pos += 6
+        runStart = pos
         continue
       }
       out += escapes[next] ?? next
       pos += 2
+      runStart = pos
+    }
+    if (!done && pos > runStart) out += raw.slice(runStart, pos)
+    if (done) raw = ''
+    else if (pos > 0) {
+      raw = pos >= raw.length ? '' : raw.slice(pos)
+      pos = 0
     }
     if (out) emit(out)
   }
@@ -187,8 +208,10 @@ function watchDesignDrafts(body: ReadableStream<Uint8Array>, observer: DesignDra
         buffer = buffer.slice(boundary + 1)
         boundary = buffer.indexOf('\n')
         if (!line.startsWith('data:')) continue
+        const payload = line.slice(5)
+        if (designs.size === 0 && !payload.includes('publish_design') && !payload.includes('"error"')) continue
         let part: { type?: string; id?: string; toolName?: string; delta?: string }
-        try { part = JSON.parse(line.slice(5)) } catch { continue }
+        try { part = JSON.parse(payload) } catch { continue }
         if (part.type === 'tool-input-start' && part.toolName === 'publish_design' && part.id) {
           const id = part.id
           designs.set(id, htmlFieldExtractor((chunk) => observer.delta(id, chunk)))
@@ -256,24 +279,54 @@ function transport(
         init?.signal?.throwIfAborted()
         return new Response(cached.body, { status: 200, headers: { 'content-type': cached.contentType } })
       }
+      if (cacheable) {
+        init?.signal?.throwIfAborted()
+        let pending = modelCatalogInFlight.get(fetcher)
+        if (!pending) {
+          pending = (async () => {
+            const response = await fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(MODEL_CATALOG_TIMEOUT_MS) })
+            const contentType = response.headers.get('content-type') ?? ''
+            if (response.status === 200 && !response.redirected && response.type !== 'opaqueredirect' && contentType.split(';', 1)[0].trim().toLowerCase() === 'application/json') {
+              const body = await readBoundedText(response, MODEL_CATALOG_MAX_BYTES)
+              if (body == null) return { status: 502, statusText: 'Bad Gateway', contentType: '' }
+              try {
+                const parsed = JSON.parse(body) as { data?: unknown } | null
+                if (parsed && typeof parsed === 'object' && Array.isArray(parsed.data) && parsed.data.length > 0) {
+                  const entry: CatalogEntry = { url: key, at: Date.now(), body, contentType }
+                  modelCatalogCaches.set(fetcher, entry)
+                  return { entry, status: 200, statusText: response.statusText, contentType }
+                }
+              } catch {
+                // Leave malformed bodies uncached and return them to the caller as-is.
+              }
+              return { body, status: 200, statusText: response.statusText, contentType }
+            }
+            const errorBody = await readBoundedText(response, MODEL_CATALOG_MAX_BYTES).catch(() => null)
+            return { body: errorBody, status: response.status, statusText: response.statusText, contentType }
+          })().finally(() => {
+            if (modelCatalogInFlight.get(fetcher) === pending) modelCatalogInFlight.delete(fetcher)
+          })
+          modelCatalogInFlight.set(fetcher, pending)
+        }
+        const callerSignal = init?.signal
+        const result = await (callerSignal
+          ? new Promise<Awaited<typeof pending>>((resolve, reject) => {
+            const onAbort = () => reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'))
+            if (callerSignal.aborted) { onAbort(); return }
+            callerSignal.addEventListener('abort', onAbort, { once: true })
+            pending.then(
+              (value) => { callerSignal.removeEventListener('abort', onAbort); resolve(value) },
+              (error) => { callerSignal.removeEventListener('abort', onAbort); reject(error) },
+            )
+          })
+          : pending)
+        if (result.entry) return new Response(result.entry.body, { status: 200, statusText: result.statusText, headers: { 'content-type': result.entry.contentType } })
+        if (result.body != null) return new Response(result.body, { status: result.status, statusText: result.statusText, headers: result.contentType ? { 'content-type': result.contentType } : undefined })
+        return new Response(null, { status: result.status, statusText: result.statusText })
+      }
       const timeout = AbortSignal.timeout(MODEL_CATALOG_TIMEOUT_MS)
       const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
-      const response = await fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal })
-      const contentType = response.headers.get('content-type') ?? ''
-      if (cacheable && response.status === 200 && !response.redirected && response.type !== 'opaqueredirect' && contentType.split(';', 1)[0].trim().toLowerCase() === 'application/json') {
-        const body = await readBoundedText(response, MODEL_CATALOG_MAX_BYTES)
-        if (body == null) return new Response(null, { status: 502 })
-        try {
-          const parsed = JSON.parse(body) as { data?: unknown } | null
-          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.data) && parsed.data.length > 0) {
-            modelCatalogCaches.set(fetcher, { url: key, at: Date.now(), body, contentType })
-          }
-        } catch {
-          // Leave malformed bodies uncached and return them to the caller as-is.
-        }
-        return new Response(body, { status: 200, statusText: response.statusText, headers: { 'content-type': contentType } })
-      }
-      return response
+      return await fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal })
     }
     const credential = session()
     const headers = new Headers(input instanceof Request ? input.headers : undefined)

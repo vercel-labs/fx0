@@ -365,7 +365,22 @@ interface ChatGateway {
   rateLimitStreak: number
   lastGatewayError: GatewayError | null
 }
+const MAX_CACHED_CHATS = 256
 const chatGateways = new Map<string, ChatGateway>()
+function rememberChatGateway(id: string, gateway: ChatGateway) {
+  chatGateways.delete(id)
+  chatGateways.set(id, gateway)
+  if (chatGateways.size > MAX_CACHED_CHATS) chatGateways.delete(chatGateways.keys().next().value!)
+}
+
+function isPublicMetadataRequest(method: string, pathname: string): boolean {
+  return method === 'GET' && (pathname === '/v1/models' || pathname.startsWith('/v1/models/') || pathname === '/coding-agent/v1/models' || pathname.startsWith('/coding-agent/v1/models/'))
+}
+
+function shouldCloseDraftAfter(result: unknown): boolean {
+  if (!result || typeof result !== 'object') return true
+  return 'ok' in result ? (result as { ok?: unknown }).ok !== true : false
+}
 
 // Every model request uses the executing turn's recorded funding. With no usable
 // credential the request fails: fx0 never falls back to the deployment's key.
@@ -379,10 +394,11 @@ function chatFetch(
   watchDraft?: ChatRuntime['watchDraft'],
 ): typeof fetch {
   return async (input, init) => {
-    const turn = executionTurn()
-    const id = await chatId()
     const url = new URL(input instanceof Request ? input.url : String(input))
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+    const publicMetadata = isPublicMetadataRequest(method, url.pathname)
+    const turn = publicMetadata ? undefined : executionTurn()
+    const id = publicMetadata ? null : await chatId()
     const modelRequest = method === 'POST' && url.pathname.endsWith('/language-model')
     const inspected = modelRequest ? inspectModelBody(init?.body) : null
     const limited = () => {
@@ -395,7 +411,7 @@ function chatFetch(
     const gateway: ChatGateway = (id && chatGateways.get(id)) || { gatewaySession: null, rateLimitStreak: 0, lastGatewayError: null }
     let observer: DesignDraftObserver | undefined
     if (id) {
-      chatGateways.set(id, gateway)
+      rememberChatGateway(id, gateway)
       // All three use the same executing turn; reserving its preview and its step adds
       // no serial round trip to the funding lookup before the model request starts.
       const [funding, draft, steps] = await Promise.all([
@@ -423,12 +439,17 @@ function chatFetch(
 }
 
 const libfxChats = new Map<string, string>()
+function rememberLibfxChat(sessionId: string, chatId: string) {
+  libfxChats.delete(sessionId)
+  libfxChats.set(sessionId, chatId)
+  if (libfxChats.size > MAX_CACHED_CHATS) libfxChats.delete(libfxChats.keys().next().value!)
+}
 async function chatOfRequest(sessionId: string | null): Promise<string | null> {
   if (!sessionId) return null
   const cached = libfxChats.get(sessionId)
   if (cached) return cached
   const chatId = await chatOfLibfxSession(sessionId)
-  if (chatId) libfxChats.set(sessionId, chatId)
+  if (chatId) rememberLibfxChat(sessionId, chatId)
   return chatId
 }
 
@@ -458,11 +479,16 @@ function chatTools(runtime: ChatRuntime, allowSubagent: boolean): FxAgentHostToo
     writes: WRITES.has(definition.name),
     async execute(input: unknown, ctx: FxToolContext) {
       const { chatId, turnId } = turnContext(ctx)
-      const host = await runtime.toolHost(chatId, turnId, ctx.signal, { hydrate: definition.name !== 'screenshot_design' })
+      const host = await runtime.toolHost(chatId, turnId, ctx.signal, { hydrate: definition.name === 'subagent' })
       const tool = createTools(host, { allowSubagent }).find((candidate) => candidate.name === definition.name)
       if (!tool) throw new Error(`unknown tool ${definition.name}`)
-      try { return await tool.execute(input, ctx) } finally {
-        if (definition.name === 'publish_design') await closeDraftCall(chatId, ctx.executionId).catch(() => {})
+      let closeDraft = definition.name === 'publish_design'
+      try {
+        const result = await tool.execute(input, ctx)
+        if (closeDraft && !shouldCloseDraftAfter(result)) closeDraft = false
+        return result
+      } finally {
+        if (closeDraft) await closeDraftCall(chatId, ctx.executionId).catch(() => {})
       }
     },
   }))
@@ -512,11 +538,12 @@ function chatModel(host: SessionState, sponsored = false) {
   return { id: effectiveModel(host), effort: effectiveEffort(host) as FxEffort, fast: effectiveFast(host) }
 }
 
-// The chat's settings for the turns its next prompts start.
-export function chatSessionOptions(host: SessionState, instructions: string, turnId: number, sponsored = false) {
+// The chat's settings for the turns its next prompts start. Omit instructions when
+// unchanged from the agent default so libfx does not duplicate them into every input event.
+export function chatSessionOptions(host: SessionState, instructions: string | undefined, turnId: number, sponsored = false) {
   return {
     model: chatModel(host, sponsored),
-    instructions,
+    ...(instructions !== undefined ? { instructions } : {}),
     context: { chatId: host.id, turnId } satisfies TurnContext,
   }
 }
@@ -526,13 +553,22 @@ export async function chatSession(
   agent: FxAgent,
   host: SessionState,
   libfxSessionId: string | null,
-  instructions: string,
+  instructions: string | undefined,
   turnId: number,
   sponsored = false,
 ): Promise<{ session: FxSession; libfxSessionId: string }> {
   const id = libfxSessionId ?? await bindLibfxSession(host.id, await agent.newSessionId())
-  libfxChats.set(id, host.id)
+  rememberLibfxChat(id, host.id)
   return { session: agent.session(id, chatSessionOptions(host, instructions, turnId, sponsored)), libfxSessionId: id }
+}
+
+// Preload the native N-API addon during /api/warm so the first turn skips sync dlopen.
+let nativePrewarm: Promise<unknown> | null = null
+export function prewarmNativeBackend(): Promise<unknown> {
+  nativePrewarm ??= import('libfx/node')
+    .then((mod) => (mod as { getBackendInfo?: (options: { backend: 'native' }) => Promise<unknown> }).getBackendInfo?.({ backend: 'native' }))
+    .catch(() => { nativePrewarm = null })
+  return nativePrewarm
 }
 
 // A subagent is an ordinary in-memory engine inside its tool call, billed to the
@@ -560,13 +596,18 @@ export async function runSubagent(
       : chatModel(host, funding.ok && 'kind' in funding.credential),
     instructions,
     tools: [
-      ...createTools(await runtime.toolHost(chatId, turnId, signal), { allowSubagent: false }).map(tool => ({
+      ...createTools(await runtime.toolHost(chatId, turnId, signal, { hydrate: false }), { allowSubagent: false }).map(tool => ({
         ...tool,
         idempotent: IDEMPOTENT.has(tool.name),
         writes: WRITES.has(tool.name),
         async execute(input: unknown, ctx: FxToolContext) {
-          try { return await tool.execute(input, ctx) } finally {
-            if (tool.name === 'publish_design') await closeDraftCall(chatId, ctx.executionId).catch(() => {})
+          let closeDraft = tool.name === 'publish_design'
+          try {
+            const result = await tool.execute(input, ctx)
+            if (closeDraft && !shouldCloseDraftAfter(result)) closeDraft = false
+            return result
+          } finally {
+            if (closeDraft) await closeDraftCall(chatId, ctx.executionId).catch(() => {})
           }
         },
       })),

@@ -1,6 +1,6 @@
 'use client'
 
-import { createContext, useContext, useEffect, useState } from 'react'
+import { createContext, memo, useContext, useEffect, useState } from 'react'
 import { isCaptureMimeType } from '../lib/capture-protocol'
 import ImagePreview from './image-preview'
 
@@ -18,10 +18,9 @@ export const CapturePreviews = createContext<CapturePreview[]>([])
 // can never execute if the user opens the screenshot in a new tab (fx0/3).
 async function sanitizeScreenshotBlob(blob: Blob): Promise<Blob | null> {
   if (!(blob instanceof Blob) || !isCaptureMimeType(blob.type) || typeof createImageBitmap !== 'function') return null
-  const normalized = new Blob([await blob.arrayBuffer()], { type: blob.type })
   let bitmap: ImageBitmap | null = null
   try {
-    bitmap = await createImageBitmap(normalized)
+    bitmap = await createImageBitmap(blob)
     if (bitmap.width < 1 || bitmap.height < 1) return null
     const canvas = document.createElement('canvas')
     canvas.width = bitmap.width
@@ -39,14 +38,14 @@ async function sanitizeScreenshotBlob(blob: Blob): Promise<Blob | null> {
   }
 }
 
-export default function ScreenshotPreview({ turnId, toolCallId }: { turnId?: number; toolCallId: string }) {
+export default memo(function ScreenshotPreview({ turnId, toolCallId }: { turnId?: number; toolCallId: string }) {
   const previews = useContext(CapturePreviews)
   const images = previews.findLast((shot) => shot.turnId === turnId && shot.toolCallId === toolCallId)?.images
   const [urls, setUrls] = useState<string[]>([])
 
   useEffect(() => {
     if (!images?.length) {
-      setUrls([])
+      setUrls((previous) => (previous.length ? [] : previous))
       return
     }
     let cancelled = false
@@ -76,4 +75,4 @@ export default function ScreenshotPreview({ turnId, toolCallId }: { turnId?: num
       ))}
     </div>
   )
-}
+})

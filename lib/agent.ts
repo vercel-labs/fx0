@@ -8,7 +8,7 @@ import { describeImageSizes, type PromptImageSize } from './prompt-images'
 import { CAPTURE_FAILURES, captureTrace, captureWidth } from './capture-protocol'
 import { signCaptureToken } from './capture-token'
 import { getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture } from './speculative-capture'
-import { chatSession, durableAgent, runSubagent, type ChatRuntime } from './libfx-agent'
+import { chatSession, durableAgent, prewarmNativeBackend, runSubagent, type ChatRuntime } from './libfx-agent'
 import { project } from './projector'
 import {
   dropChatCredential,
@@ -156,36 +156,45 @@ function buildToolHost(host: SessionState, turnId: number): ToolHost {
         if (typeof oldString !== 'string' || !oldString || typeof newString !== 'string') {
           return { ok: false, reason: 'invalid', error: `edit ${index + 1}: old_string must be a non-empty string and new_string a string` }
         }
-        const matches = html.split(oldString).length - 1
-        if (matches !== 1) {
+        const first = html.indexOf(oldString)
+        const second = first >= 0 ? html.indexOf(oldString, first + 1) : -1
+        if (first < 0 || second >= 0) {
+          const matches = first < 0 ? 0 : html.split(oldString).length - 1
           return {
             ok: false,
             reason: 'match',
             error: `edit ${index + 1}: old_string matched ${matches} times; it must match exactly once (nothing was published)`,
           }
         }
-        html = html.replace(oldString, () => newString)
+        html = html.slice(0, first) + newString + html.slice(first + oldString.length)
       }
       return publishDesign(html)
     },
   }
 }
 
-function capabilitySearch(host: SessionState, query: string) {
-  const catalog = [
-    ...createTools(buildToolHost(host, 0)).map((t) => ({
+let cachedToolCatalog: { name: string; kind: 'tool'; description: string }[] | null = null
+const catalogTemplateHost = new Proxy({} as ToolHost, {
+  get() {
+    return () => { throw new Error('tool catalog does not execute') }
+  },
+})
+
+function capabilitySearch(_host: SessionState, query: string) {
+  cachedToolCatalog ??= [
+    ...createTools(catalogTemplateHost).map((t) => ({
       name: t.name,
-      kind: 'tool',
+      kind: 'tool' as const,
       description: (t.description ?? '').slice(0, 160),
     })),
     {
       name: 'web_search',
-      kind: 'tool',
+      kind: 'tool' as const,
       description: 'Gateway-executed public web search; no separate provider key required.',
     },
   ]
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
-  return catalog.filter((c) => words.some((w) => `${c.name} ${c.description}`.toLowerCase().includes(w))).slice(0, 10)
+  return cachedToolCatalog.filter((c) => words.some((w) => `${c.name} ${c.description}`.toLowerCase().includes(w))).slice(0, 10)
 }
 
 // A chat started with a DESIGN.md carries it in the system prompt from the first
@@ -216,13 +225,14 @@ async function hydrateSession(host: SessionState): Promise<StoredSession | null>
   return stored
 }
 
-// Warm-up while the user types: the chat's state and the process's agent.
+// Warm-up while the user types: the chat's state, durable backend, and native addon.
 export async function warmChat(host: SessionState): Promise<void> {
   await Promise.all([
     hydrateSession(host),
     // newSessionId() loads libfx's durable backend (about 330 ms of module loading on a
     // new instance) and returns an id without writing anything; the id is discarded.
     agent().newSessionId(),
+    prewarmNativeBackend(),
   ])
 }
 
@@ -263,7 +273,7 @@ export async function submitPrompt(
   submitter?: SessionData,
   assets?: PendingDesignAssets,
   imageSizes?: PromptImageSize[],
-): Promise<{ id: number; seq: number; trialChat: boolean; rejected?: boolean }> {
+): Promise<{ id: number; seq: number; trialChat: boolean; rejected?: boolean; libfxSessionId?: string }> {
   // A turn needs at least 15 minutes left on the credential it bills; libfx runs
   // it, including a crash recovery, within that.
   const credential = submitter ?? host.gatewaySession
@@ -276,15 +286,19 @@ export async function submitPrompt(
   const id = submitted.id
   let accepted: FxSession | null = null
   let rejected = false
+  let resolvedLibfxSessionId: string | undefined
   try {
     // Pinned before libfx sees the message: whether it starts a turn or joins
-    // the running one, no turn can run without its funding record.
-    if (funding) await saveTrialCredential(host.id, funding, id)
-    else await saveTurnCredential(host.id, sender!, id)
+    // the running one, no turn can run without its funding record. Hydrating state
+    // touches disjoint Redis keys, so both run in parallel.
+    const [, stored] = await Promise.all([
+      funding ? saveTrialCredential(host.id, funding, id) : saveTurnCredential(host.id, sender!, id),
+      hydrateSession(host),
+    ])
     stages.mark('credential')
-    const stored = await hydrateSession(host)
-    stages.mark('hydrate')
-    const { session } = await chatSession(agent(), host, stored?.libfxSessionId ?? null, agentInstructions(host), id, !!funding)
+    const customInstructions = host.designMd?.text ? agentInstructions(host) : undefined
+    const { session, libfxSessionId } = await chatSession(agent(), host, stored?.libfxSessionId ?? null, customInstructions, id, !!funding)
+    resolvedLibfxSessionId = libfxSessionId
     stages.mark('bind')
     // Each attached image, in order, as the design can name it.
     const placeable = assets?.handles.length
@@ -326,7 +340,7 @@ export async function submitPrompt(
     const text = accepted ? 'The attached images could not be stored. Send the message again.' : `prompt rejected: ${reason}`
     await emit(host, { type: 'error', id, turnId: id, text })
   }
-  return { id, seq: submitted.event.seq ?? 0, trialChat: submitted.trialChat, ...(rejected ? { rejected: true } : {}) }
+  return { id, seq: submitted.event.seq ?? 0, trialChat: submitted.trialChat, ...(rejected ? { rejected: true } : {}), ...(resolvedLibfxSessionId ? { libfxSessionId: resolvedLibfxSessionId } : {}) }
 }
 
 // A token the same login renewed for the same team reaches that login's running
@@ -341,21 +355,29 @@ export async function renewTurnCredential(host: SessionState): Promise<void> {
   }
 }
 
-const followers = new Map<string, Promise<void>>()
+const followersSymbol = Symbol.for('fx0.followers')
+function followerRegistry(): Map<string, Promise<void>> {
+  const g = globalThis as unknown as Record<symbol, Map<string, Promise<void>> | undefined>
+  g[followersSymbol] ??= new Map()
+  return g[followersSymbol]
+}
 
 // Copies the chat's libfx stream into its transcript until the chat stays idle
 // for idleMs or the signal aborts. One follower per chat per process; the
 // cursor check keeps followers in other processes from writing a line twice.
-export function followChat(host: SessionState, { idleMs = 20_000, signal }: { idleMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+export function followChat(host: SessionState, { idleMs = 20_000, signal, libfxSessionId }: { idleMs?: number; signal?: AbortSignal; libfxSessionId?: string } = {}): Promise<void> {
+  const followers = followerRegistry()
   const running = followers.get(host.id)
   if (running) return running
   const follow = (async () => {
-    const stored = await readSession(host.id)
-    if (!stored?.libfxSessionId) return
-    await project(agent(), host, stored.libfxSessionId, { idleMs, signal })
+    const resolvedId = libfxSessionId ?? (await readSession(host.id))?.libfxSessionId
+    if (!resolvedId) return
+    await project(agent(), host, resolvedId, { idleMs, signal })
   })()
     .catch((error) => log(host.id, 'follow:error', { error: errorText(error) }))
-    .finally(() => followers.delete(host.id))
+    .finally(() => {
+      if (followers.get(host.id) === follow) followers.delete(host.id)
+    })
   followers.set(host.id, follow)
   return follow
 }
@@ -450,22 +472,24 @@ async function captureDesign(
 ): Promise<CaptureShot & { revision: number }> {
   const started = performance.now()
   if (width) host.lastCaptureWidth = width
-  // Check the speculative capture cache before asking the browser tab (0 RTT on local LRU hit).
-  const knownRevision = host.latestArtifactRevision
-  if (knownRevision && knownRevision > 0) {
-    const localHit = getLocalSpeculativeCapture(host.id, knownRevision, full, width)
-    if (localHit) {
-      log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', path: 'speculative-local', totalMs: Math.round(performance.now() - started), revision: knownRevision })
-      return { images: localHit.images, width: localHit.width, height: localHit.height, truncated: localHit.truncated, revision: knownRevision }
+  // Speculative captures are only ever stored for viewport shots (full === false).
+  if (!full) {
+    const knownRevision = host.latestArtifactRevision
+    if (knownRevision && knownRevision > 0) {
+      const localHit = getLocalSpeculativeCapture(host.id, knownRevision, false, width)
+      if (localHit) {
+        log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', path: 'speculative-local', totalMs: Math.round(performance.now() - started), revision: knownRevision })
+        return { images: localHit.images, width: localHit.width, height: localHit.height, truncated: localHit.truncated, revision: knownRevision }
+      }
     }
-  }
-  const latestRevision = knownRevision && knownRevision > 0 ? knownRevision : await readArtifactRevision(host.id)
-  if (latestRevision > 0) {
-    host.latestArtifactRevision = latestRevision
-    const redisHit = await readSpeculativeCaptureRedis(host.id, latestRevision, full, width)
-    if (redisHit) {
-      log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', path: 'speculative-redis', totalMs: Math.round(performance.now() - started), revision: latestRevision })
-      return { images: redisHit.images, width: redisHit.width, height: redisHit.height, truncated: redisHit.truncated, revision: latestRevision }
+    const latestRevision = knownRevision && knownRevision > 0 ? knownRevision : await readArtifactRevision(host.id)
+    if (latestRevision > 0) {
+      host.latestArtifactRevision = latestRevision
+      const redisHit = await readSpeculativeCaptureRedis(host.id, latestRevision, false, width)
+      if (redisHit) {
+        log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', path: 'speculative-redis', totalMs: Math.round(performance.now() - started), revision: latestRevision })
+        return { images: redisHit.images, width: redisHit.width, height: redisHit.height, truncated: redisHit.truncated, revision: latestRevision }
+      }
     }
   }
   const cid = crypto.randomUUID()
@@ -490,7 +514,7 @@ async function captureDesign(
   const { shot } = outcome
   log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', ...(shot.timing ? captureTrace(server, shot.timing) : { totalMs: Math.round(server.totalMs) }) })
   const previewWaitMs = shot.timing?.previewWaitMs ?? 0
-  if (previewWaitMs > 0 && toolCallId) await recordPreviewWait(host.id, toolCallId, previewWaitMs).catch(() => {})
+  if (previewWaitMs > 0 && toolCallId) void recordPreviewWait(host.id, toolCallId, previewWaitMs).catch(() => {})
   return { ...shot, revision }
 }
 
@@ -650,7 +674,7 @@ export async function debugState(host: SessionState) {
     busy: active != null,
     currentTurnId: active?.id ?? null,
     lastActivity: new Date(stored?.lastActivity ?? Date.now()).toISOString(),
-    following: followers.has(host.id),
+    following: followerRegistry().has(host.id),
     pendingQuestion: question?.qid ?? null,
     projectedCursor: projected,
     artifactRevision: view.artifactRevision,

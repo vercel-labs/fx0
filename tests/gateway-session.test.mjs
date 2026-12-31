@@ -331,3 +331,43 @@ test('GET /coding-agent/v1/models caches 200 OK JSON for 5 minutes with independ
   assert.equal(calls, 9)
 })
 
+test('concurrent cold model-catalog fetches coalesce and isolate caller aborts', async (t) => {
+  clearModelCatalogCache()
+  t.after(clearModelCatalogCache)
+  let calls = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const sharedFetcher = async () => {
+    calls++
+    await gate
+    return Response.json({ data: [{ id: 'shared-model' }] })
+  }
+  const url = 'https://ai-gateway.vercel.sh/coding-agent/v1/models'
+  const a = gatewayFetch({ gatewaySession: null }, sharedFetcher)
+  const b = gatewayFetch({ gatewaySession: null }, sharedFetcher)
+  const c = gatewayFetch({ gatewaySession: null }, sharedFetcher)
+  const abortB = new AbortController()
+  const pA = a(url)
+  const pB = b(url, { signal: abortB.signal })
+  const pC = c(url)
+  abortB.abort(new Error('cancel-b'))
+  await assert.rejects(pB, /cancel-b/)
+  release()
+  const [resA, resC] = await Promise.all([pA, pC])
+  assert.equal(calls, 1)
+  assert.deepEqual(await resA.json(), { data: [{ id: 'shared-model' }] })
+  assert.deepEqual(await resC.json(), { data: [{ id: 'shared-model' }] })
+})
+
+test('htmlFieldExtractor trims consumed prefix and stays linear on 512 KiB streamed HTML', () => {
+  const expected = '<div>"hello"\n\t\\u0041</div>'.repeat(20_000)
+  const json = `{"pad":"${'x'.repeat(10_000)}","html":${JSON.stringify(expected)},"capture":true}`
+  let out = ''
+  const push = htmlFieldExtractor((chunk) => { out += chunk })
+  const started = performance.now()
+  for (let index = 0; index < json.length; index += 7) push(json.slice(index, index + 7))
+  const elapsed = performance.now() - started
+  assert.equal(out, expected)
+  assert.ok(elapsed < 500, `expected linear extraction (<500ms), got ${elapsed.toFixed(1)}ms`)
+})
+

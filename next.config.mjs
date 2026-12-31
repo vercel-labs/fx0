@@ -22,6 +22,9 @@ const nextConfig = {
       './node_modules/libfx/fx-term.wasm',
       './node_modules/libfx/fx-core.wasm',
       './node_modules/libfx/node-wasm.js',
+      './node_modules/libfx/wasm-runtime.js',
+      './node_modules/libfx/wasm-terminal.js',
+      './node_modules/libfx/wasm-module.js',
     ],
   },
   env: {

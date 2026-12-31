@@ -654,6 +654,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     promptStreams.current.clear()
     clientLog.current = []
     setPreviews([])
+    cancelStreamFlush()
     setEntries([])
     setSessions([])
     setUser(null)
@@ -776,9 +777,24 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         setAgentWidth(agentWidthRef.current)
       }
     }
+    let resizeRaf: number | null = null
+    const onResize = () => {
+      if (typeof requestAnimationFrame !== 'function') {
+        reconcilePaneWidths()
+        return
+      }
+      if (resizeRaf !== null) return
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null
+        reconcilePaneWidths()
+      })
+    }
     reconcilePaneWidths()
-    window.addEventListener('resize', reconcilePaneWidths)
-    return () => window.removeEventListener('resize', reconcilePaneWidths)
+    window.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      if (resizeRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(resizeRaf)
+    }
   }, [previewOpen])
 
   useEffect(() => {
@@ -860,6 +876,49 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     }
   }, [mobileSidebarOpen])
 
+  // Coalesce high-frequency streaming text/reasoning deltas and draft HTML updates
+  // to at most once per animation frame (immediate in environments without rAF, and
+  // flushed before any structural event or cleared on session switch).
+  const pendingEntryItems = useRef<StreamItem[]>([])
+  const pendingDraftUpdate = useRef<{ value: { id: string; html: string } | null } | null>(null)
+  const streamFlushRaf = useRef<number | null>(null)
+  const cancelStreamFlush = useCallback(() => {
+    pendingEntryItems.current = []
+    pendingDraftUpdate.current = null
+    if (streamFlushRaf.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamFlushRaf.current)
+    }
+    streamFlushRaf.current = null
+  }, [])
+  const flushStreamUpdates = useCallback(() => {
+    if (streamFlushRaf.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamFlushRaf.current)
+      streamFlushRaf.current = null
+    }
+    const items = pendingEntryItems.current
+    if (items.length > 0) {
+      pendingEntryItems.current = []
+      setEntries((prev) => items.reduce(applyStreamItem, prev))
+    }
+    const draft = pendingDraftUpdate.current
+    if (draft !== null) {
+      pendingDraftUpdate.current = null
+      setDesignDraft((prev) => (prev === draft.value ? prev : draft.value))
+    }
+  }, [])
+  const scheduleStreamFlush = useCallback(() => {
+    if (typeof requestAnimationFrame !== 'function') {
+      flushStreamUpdates()
+      return
+    }
+    if (streamFlushRaf.current !== null) return
+    streamFlushRaf.current = requestAnimationFrame(() => {
+      streamFlushRaf.current = null
+      flushStreamUpdates()
+    })
+  }, [flushStreamUpdates])
+  useEffect(() => cancelStreamFlush, [cancelStreamFlush])
+
   const applyEvent = useCallback(
     (sourceSessionId: string, item: StreamItem) => {
       if (!privateAccess.current || sourceSessionId !== activeSession.current) return
@@ -867,14 +926,22 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       // Provisional bytes have their own generation and UTF-16 offset. Replayed
       // prefixes overlap safely; they never concatenate a second copy of the HTML.
       if (item.type === 'design_draft') {
+        const wasEmpty = !draftState.current.draft
         const next = applyDesignDraft(draftState.current, item, currentView.current.artifactRevision)
         if (next === draftState.current) return
+        const isFirstOrClear = !next.draft || wasEmpty || lastDraftId.current !== next.draft.id
         draftState.current = next
-        setDesignDraft(next.draft)
         if (next.draft && lastDraftId.current !== next.draft.id) {
           lastDraftId.current = next.draft.id
           void loadCaptureRuntime()
           if (wideViewport.current) setPreviewVisibility(true)
+        }
+        if (isFirstOrClear) {
+          pendingDraftUpdate.current = null
+          setDesignDraft((prev) => (prev === next.draft ? prev : next.draft))
+        } else {
+          pendingDraftUpdate.current = { value: next.draft }
+          scheduleStreamFlush()
         }
         return
       }
@@ -973,7 +1040,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       if (joined != null) setStartedTurns((prev) => new Set(prev).add(joined))
       if (item.type === 'artifact' || item.type === 'done' || item.type === 'error') {
         draftState.current = applyDesignDraft(draftState.current, item, currentView.current.artifactRevision)
-        setDesignDraft(draftState.current.draft)
+        pendingDraftUpdate.current = null
+        setDesignDraft((prev) => (prev === draftState.current.draft ? prev : draftState.current.draft))
       }
       if (item.type === 'done' || item.type === 'error') {
         setActiveTurnId(null)
@@ -988,9 +1056,21 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
           return upsertSession(seeded, sourceSessionId, item)
         })
       }
-      setEntries((prev) => applyStreamItem(prev, item))
+      if ((item.type === 'text' || item.type === 'reasoning') && typeof requestAnimationFrame === 'function') {
+        pendingEntryItems.current.push(item)
+        scheduleStreamFlush()
+      } else {
+        if (pendingEntryItems.current.length > 0) {
+          const buffered = pendingEntryItems.current
+          pendingEntryItems.current = []
+          buffered.push(item)
+          setEntries((prev) => buffered.reduce(applyStreamItem, prev))
+        } else {
+          setEntries((prev) => applyStreamItem(prev, item))
+        }
+      }
     },
-    [adoptSessionView],
+    [adoptSessionView, scheduleStreamFlush],
   )
 
   const ingest = useCallback((sourceSessionId: string, item: StreamItem, afterSeq?: number) => {
@@ -1151,22 +1231,34 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     ? previewOpen ? 'hidden lg:block' : ''
     : previewOpen ? 'hidden flex-col-reverse lg:flex' : 'flex flex-col-reverse'
 
-  // While the reader is at the end, the transcript stays there: before each paint
-  // when entries change, and whenever it or its viewport changes size between
-  // entries (fonts, markdown, images, the composer growing).
-  useLayoutEffect(() => {
+  // While the reader is at the end, the transcript stays there: coalesced to one
+  // animation frame when entries or element sizes change (fonts, markdown, images,
+  // the composer growing) instead of forcing synchronous layout on every token.
+  const scrollRaf = useRef<number | null>(null)
+  const scheduleScrollToBottom = useCallback(() => {
     if (!stickToBottom.current) return
-    const el = threadRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [entries, activeTurnId, threadSettled])
+    const run = () => {
+      scrollRaf.current = null
+      if (!stickToBottom.current) return
+      const el = threadRef.current
+      if (el) el.scrollTop = el.scrollHeight
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      run()
+      return
+    }
+    if (scrollRaf.current !== null) return
+    scrollRaf.current = requestAnimationFrame(run)
+  }, [])
+  useLayoutEffect(() => {
+    scheduleScrollToBottom()
+  }, [entries, activeTurnId, threadSettled, scheduleScrollToBottom])
 
   useEffect(() => {
     const el = threadRef.current
     const content = threadContentRef.current
     if (!el || !content || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      if (stickToBottom.current) el.scrollTop = el.scrollHeight
-    })
+    const observer = new ResizeObserver(scheduleScrollToBottom)
     observer.observe(el)
     observer.observe(content)
     // Expanding something in the transcript (a tool's output) grows it under the
@@ -1181,8 +1273,12 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       observer.disconnect()
       content.removeEventListener('pointerdown', onToggle, true)
       content.removeEventListener('click', onToggle, true)
+      if (scrollRaf.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollRaf.current)
+        scrollRaf.current = null
+      }
     }
-  }, [])
+  }, [scheduleScrollToBottom])
 
   function onThreadScroll() {
     const el = threadRef.current
@@ -1328,6 +1424,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     document.documentElement.classList.remove('chat-url')
     const state = transcriptState(snapshot.transcript)
     cacheSession(id, snapshot)
+    cancelStreamFlush()
     activeSession.current = id
     privateAccess.current = !signedOut.current && authAllowed.current && id !== 'draft'
     promptStreams.current.clear()
@@ -1451,6 +1548,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   // An empty chat: no entries, turn, design or stream state. The composer and the URL
   // are the caller's.
   function clearChatView() {
+    cancelStreamFlush()
     setEntries([])
     setArtifactRevision(0)
     setActiveTurnId(null)
@@ -1460,6 +1558,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setDebugOpen(false)
     setChatMenuOpen(false)
     setSessionId('draft')
+    cancelStreamFlush()
     activeSession.current = 'draft'
     privateAccess.current = false
     promptStreams.current.clear()
@@ -1615,6 +1714,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setSendAccepted(false)
     setActivityStarts((starts) => startActivity(starts, targetSession, Date.now()))
     setInteractionNotice(null)
+    flushStreamUpdates()
     setEntries((prev) => [
       ...prev,
       {
@@ -2125,19 +2225,68 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const visibleErrorNotice =
     interactionNotice?.tone === 'error' ? interactionNotice : null
 
+  const startedTurnsList = useMemo(() => [...startedTurns], [startedTurns])
+  const sessionPreviews = useMemo(
+    () => previews.filter((preview) => preview.sessionId === sessionId),
+    [previews, sessionId],
+  )
+  const currentSession = useMemo(
+    () => sessions.find((session) => session.id === sessionId),
+    [sessions, sessionId],
+  )
+  const stopRef = useRef(stop)
+  stopRef.current = stop
+  const newDesignRef = useRef(newDesign)
+  newDesignRef.current = newDesign
+  const openSignInRef = useRef(openSignIn)
+  openSignInRef.current = openSignIn
+  const onComposerInputRef = useRef(onComposerInput)
+  onComposerInputRef.current = onComposerInput
+  const closePreviewRef = useRef(closePreview)
+  closePreviewRef.current = closePreview
+  const signOutRef = useRef(signOut)
+  signOutRef.current = signOut
+  const switchTeamRef = useRef(switchTeam)
+  switchTeamRef.current = switchTeam
+  const grantTeamsRef = useRef(grantTeams)
+  grantTeamsRef.current = grantTeams
+  const handleSend = useCallback((text: string, images: Parameters<typeof send>[1]) => sendRef.current(text, images), [])
+  const handleStop = useCallback(() => { void stopRef.current() }, [])
+  const handleNewDesign = useCallback(() => { newDesignRef.current() }, [])
+  const handleOpenSignIn = useCallback(() => { openSignInRef.current() }, [])
+  const handleComposerInput = useCallback((text: string) => { onComposerInputRef.current(text) }, [])
+  const handleClosePreview = useCallback(() => { closePreviewRef.current() }, [])
+  const handleSignOut = useCallback(() => { void signOutRef.current() }, [])
+  const handleSwitchTeam = useCallback((teamId: string) => switchTeamRef.current(teamId), [])
+  const handleGrantTeams = useCallback(() => { grantTeamsRef.current() }, [])
+  const handlePreviewCaptureDone = useCallback((cid: string, answered: boolean) => {
+    if (answered) clearCaptureAckTimer(cid)
+    else {
+      const current = captureQueueRef.current.find((entry) => entry.cid === cid)
+      if (current) setOffscreenWarm({ sessionId: current.sessionId, revision: current.revision })
+    }
+    setCaptureQueue((queue) => answered
+      ? queue.filter((entry) => entry.cid !== cid)
+      : queue.map((entry) => (entry.cid === cid ? { ...entry, offscreen: true } : entry)))
+  }, [clearCaptureAckTimer])
+  const handleOffscreenCaptureDone = useCallback((cid: string) => {
+    clearCaptureAckTimer(cid)
+    setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))
+  }, [clearCaptureAckTimer])
+
   const liveChat = useMemo<ChatBoot>(() => ({
-    sessionId, snapshot: { transcript: { version: 1, entries, view: { artifactRevision: previewSource.revision }, activeTurnId, activeTurnStartedAt: turnStartedAt, startedTurns: [...startedTurns], lastSeq: streamStartSeq, serverInstance: null }, summary: null },
+    sessionId, snapshot: { transcript: { version: 1, entries, view: { artifactRevision: previewSource.revision }, activeTurnId, activeTurnStartedAt: turnStartedAt, startedTurns: startedTurnsList, lastSeq: streamStartSeq, serverInstance: null }, summary: null },
     now: 0, missing: false,
-  }), [sessionId, entries, previewSource.revision, activeTurnId, turnStartedAt, startedTurns, streamStartSeq])
+  }), [sessionId, entries, previewSource.revision, activeTurnId, turnStartedAt, startedTurnsList, streamStartSeq])
   const region = (render: (view: ChatBoot) => ReactNode) => (
-    <Suspense fallback={render(liveChat)}>
+    <Suspense fallback={chatReady ? null : render(liveChat)}>
       <BootRegion boot={boot} live={chatReady ? liveChat : undefined}>{render}</BootRegion>
     </Suspense>
   )
   const accountRegion = (sidebarAccount = false, side?: 'top' | 'bottom') => (
-    <Suspense fallback={<AccountMenu user={accountUser} sidebar={sidebarAccount} side={side} team={team} onSignOut={() => void signOut()} signOutStatus={signOutStatus} onSignIn={openSignIn} onSwitchTeam={switchTeam} onGrantTeams={grantTeams} />}>
+    <Suspense fallback={user !== undefined ? null : <AccountMenu user={accountUser} sidebar={sidebarAccount} side={side} team={team} onSignOut={handleSignOut} signOutStatus={signOutStatus} onSignIn={handleOpenSignIn} onSwitchTeam={handleSwitchTeam} onGrantTeams={handleGrantTeams} />}>
       <BootRegion boot={account} live={user === undefined ? undefined : { user: accountUser ?? null, team }}>
-        {(view) => <AccountMenu user={view.user?.guest ? null : view.user} sidebar={sidebarAccount} side={side} team={view.team} onSignOut={() => void signOut()} signOutStatus={signOutStatus} onSignIn={openSignIn} onSwitchTeam={switchTeam} onGrantTeams={grantTeams} />}
+        {(view) => <AccountMenu user={view.user?.guest ? null : view.user} sidebar={sidebarAccount} side={side} team={view.team} onSignOut={handleSignOut} signOutStatus={signOutStatus} onSignIn={handleOpenSignIn} onSwitchTeam={handleSwitchTeam} onGrantTeams={handleGrantTeams} />}
       </BootRegion>
     </Suspense>
   )
@@ -2421,7 +2570,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 where it does after the switch and no line rewraps. */}
             <div ref={threadContentRef} className="mx-auto mb-auto w-full max-w-2xl px-4 py-4 sm:px-5">
               {region((view) => (
-                <CapturePreviews value={previews.filter((preview) => preview.sessionId === view.sessionId)}>
+                <CapturePreviews value={view.sessionId === sessionId ? sessionPreviews : previews.filter((preview) => preview.sessionId === view.sessionId)}>
                   <Transcript sessionId={view.sessionId} entries={view.snapshot.transcript.entries}
                     activeTurnId={view.snapshot.transcript.activeTurnId} startedTurns={view.snapshot.transcript.startedTurns}
                     drafting={designDraft != null}
@@ -2457,13 +2606,13 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
               sessionId={sessionId}
               initialGeneration={initialGeneration}
               sessionReady={chatReady}
-              knownGeneration={sessions.find((session) => session.id === sessionId)?.generation}
+              knownGeneration={currentSession?.generation}
               preference={preference}
-              onSend={send}
-              onStop={() => void stop()}
-              onNewSession={newDesign}
-              onSignIn={openSignIn}
-              onDraftInput={onComposerInput}
+              onSend={handleSend}
+              onStop={handleStop}
+              onNewSession={handleNewDesign}
+              onSignIn={handleOpenSignIn}
+              onDraftInput={handleComposerInput}
             />
             {/* The account and the repo link live at the foot of the rail; with the
                 rail shut they sit at the foot of the conversation, in line with the prompt. */}
@@ -2519,20 +2668,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 draft={designDraft?.html ?? null}
                 accessAllowed={!authBlocked && signOutStatus == null}
                 intro={view.snapshot.transcript.entries.length === 0}
-                onClose={closePreview}
+                onClose={handleClosePreview}
                 capture={captureRequest && !captureRequest.offscreen && captureRequest.sessionId === view.sessionId ? captureRequest : null}
                 onPainted={handlePreviewPainted}
                 onInteracted={handlePreviewInteracted}
-                onCaptureDone={(cid, answered) => {
-                  if (answered) clearCaptureAckTimer(cid)
-                  else {
-                    const current = captureQueueRef.current.find((entry) => entry.cid === cid)
-                    if (current) setOffscreenWarm({ sessionId: current.sessionId, revision: current.revision })
-                  }
-                  setCaptureQueue((queue) => answered
-                    ? queue.filter((entry) => entry.cid !== cid)
-                    : queue.map((entry) => (entry.cid === cid ? { ...entry, offscreen: true } : entry)))
-                }}
+                onCaptureDone={handlePreviewCaptureDone}
               />
             ))}
           </>
@@ -2543,10 +2683,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
             warmTarget={offscreenWarm}
             getPreviewFrame={getPreviewFrame}
             accessAllowed={!authBlocked && signOutStatus == null}
-            onDone={(cid) => {
-              clearCaptureAckTimer(cid)
-              setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))
-            }}
+            onDone={handleOffscreenCaptureDone}
           />
         )}
       </main>
