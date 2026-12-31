@@ -6,9 +6,11 @@ import './runtime.test.mjs'
 import {
   DESIGN_ARTIFACT_EMBEDDED_CSP,
   designFrameHtml,
+  googleFontStylesheets,
   MAX_DESIGN_ARTIFACT_BYTES,
   normalizeDesignArtifactHtml,
   prepareDesignArtifactHtml,
+  rewriteRemoteImages,
   validateDesignArtifactHtml,
 } from '../lib/design-artifact.ts'
 import {
@@ -965,6 +967,51 @@ test('design artifact validation stays linear on pathological srcset and unclose
   const unclosed = `<!doctype html><html><head></head><body>${'<html '.repeat(5000)}</body></html>`
   assert.equal(validateDesignArtifactHtml(unclosed, { remoteImages: false }).ok, false)
   assert.ok(performance.now() - start < 250)
+})
+
+test('design artifact parser resists HTML5 differential smuggling, O(n^2) CSS scanning, and U+0130 offset drift', () => {
+  // Non-terminated raw-text lookalikes must not hide subsequent prohibited tags.
+  for (const body of [
+    '<script_><iframe src="https://example.com"></iframe></script_>',
+    '<style_><iframe src="https://example.com"></iframe></style_>',
+    '<script\x0b><iframe src="https://example.com"></iframe></script>',
+    '<div a=b"><iframe src="https://example.com"></iframe>"</div>',
+    '<div a=b\'><iframe src="https://example.com"></iframe>\'</div>',
+    '<div a=\x0b"><iframe src="https://example.com"></iframe>"</div>',
+  ]) {
+    assertInvalid(documentWith(body), 'design artifact must not contain <iframe> elements')
+  }
+
+  // Properly quoted '>' stays inside the attribute, and non-terminated </script_>/</style_> do not close raw text.
+  for (const body of [
+    '<div title="a>b" data-x = "c>d"><p>ok</p></div>',
+    '<script>const s = "</script_><iframe src=x>";</script>',
+    '<style>.a::before{content:"</style_>"}</style>',
+  ]) {
+    assert.equal(validateDesignArtifactHtml(documentWith(body)).ok, true, body)
+  }
+
+  // U+0130 ('İ') expands 1 -> 2 UTF-16 code units under String.prototype.toLowerCase(); ASCII lowercasing preserves offsets.
+  const dotI = documentWith(
+    '<div style="background:URL(https://example.com/a.png)">İstanbul</div>',
+    '<title>İİİ</title><style>.h{background:url(https://example.com/b.png)}</style>',
+  )
+  assert.equal(validateDesignArtifactHtml(dotI).ok, true)
+  const seen = []
+  const png = 'data:image/png;base64,AA=='
+  const rewritten = rewriteRemoteImages(dotI, (url) => { seen.push(url); return png })
+  assert.deepEqual(seen, ['https://example.com/b.png', 'https://example.com/a.png'])
+  assert.equal(rewritten.includes(`background:url(${png})`), true)
+  assert.equal(rewritten.includes('https://example.com/'), false)
+
+  // Many unclosed CSS comments containing url( and empty <style> blocks stay strictly linear.
+  const styleUnit = '<style>/*url(</style>'
+  const repeatedComments = documentWith(styleUnit.repeat(Math.floor((MAX_DESIGN_ARTIFACT_BYTES - 200) / styleUnit.length)))
+  assert.equal(validateDesignArtifactHtml(repeatedComments).ok, true)
+  const start = performance.now()
+  assert.equal(rewriteRemoteImages(repeatedComments, () => png), repeatedComments)
+  assert.deepEqual(googleFontStylesheets(repeatedComments), [])
+  assert.ok(performance.now() - start < 500)
 })
 
 test('designFrameHtml omits dead design and duplicate sourceHtml, escapes only script-breaking tokens, and memoizes capture script', () => {
