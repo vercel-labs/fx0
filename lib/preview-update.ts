@@ -40,6 +40,8 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
     render: Document
     authored: Map<Element, Element>
     ids: Map<string, Element | null>
+    fontStyle: Element | null
+    fontCss: string | null
   }
   type Change = { kind: 'css' | 'style' | 'text'; before: Element; after: Element }
   let baseline: Snapshot | undefined
@@ -76,6 +78,9 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
   function isStyle(element: Element): element is HTMLStyleElement {
     return element.namespaceURI === htmlNamespace && element.localName === 'style'
   }
+  function isFontStyle(element: Element): boolean {
+    return isStyle(element) && element.getAttribute('data-fx0-fonts') === '' && element.attributes.length === 1 && textOnly(element)
+  }
   function textOnly(element: Element): boolean {
     return [...element.childNodes].every(node => node.nodeType === 3)
   }
@@ -89,9 +94,18 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
     const result: Snapshot = {
       source: parser.parseFromString(source, 'text/html'),
       render: parser.parseFromString(render, 'text/html'),
-      authored: new Map(), ids: new Map(),
+      authored: new Map(), ids: new Map(), fontStyle: null, fontCss: null,
     }
     if (result.source.doctype?.name !== 'html' || result.render.doctype?.name !== 'html') reject('missing-doctype')
+    const headFontStyles = (head: HTMLHeadElement | null) =>
+      head ? children(head).filter(node => node.nodeType === 1 && isFontStyle(node as Element)) : []
+    const sourceFonts = headFontStyles(result.source.head)
+    const renderFonts = headFontStyles(result.render.head)
+    if (renderFonts.length > sourceFonts.length) {
+      if (sourceFonts.length > 0 || renderFonts.length > 1) reject('source-render-shape-mismatch')
+      result.fontStyle = renderFonts[0] as Element
+      result.fontCss = result.fontStyle.textContent
+    }
     function pair(a: Node, b: Node): void {
       sameType(a, b)
       if (a.nodeType === 1) {
@@ -101,7 +115,8 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
         // Embedding CSS images may change raw style text, including an empty style.
         if (isStyle(authored) && textOnly(authored) && textOnly(rendered)) return
       }
-      const left = children(a), right = children(b)
+      const left = children(a)
+      const right = b === result.render.head && result.fontStyle ? children(b).filter(node => node !== result.fontStyle) : children(b)
       if (left.length !== right.length) reject('source-render-shape-mismatch')
       left.forEach((node, index) => pair(node, right[index]))
     }
@@ -126,6 +141,7 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
       standard(element) && !editable(authored) && !editable(element)
   }
   function compare(previous: Snapshot, next: Snapshot, rendered: boolean, changes: Change[], successors: Map<Element, Element>): void {
+    if (rendered && previous.fontCss !== next.fontCss) reject('fonts-changed')
     function walk(a: Node, b: Node, inert: boolean): void {
       sameType(a, b)
       if (a.nodeType === 1) {
@@ -154,7 +170,8 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
         }
         inert = inert || before.localName === 'template'
       } else if (a.nodeValue !== b.nodeValue) reject('unsupported-content-change')
-      const left = children(a), right = children(b)
+      const left = rendered && a === previous.render.head && previous.fontStyle ? children(a).filter(node => node !== previous.fontStyle) : children(a)
+      const right = rendered && b === next.render.head && next.fontStyle ? children(b).filter(node => node !== next.fontStyle) : children(b)
       if (left.length !== right.length) reject('tree-shape-changed')
       left.forEach((node, index) => walk(node, right[index], inert))
     }
@@ -182,9 +199,9 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
     }
     if (!isStyle(element)) return null
     const expected = [...state.authored.keys()].filter(candidate => isStyle(candidate) &&
-      candidate.textContent === element.textContent && sameAttributes(candidate, element))
+      sameAttributes(candidate, element) && candidate.textContent === element.textContent)
     const matches = [...document.querySelectorAll('style')].filter(candidate => isStyle(candidate) &&
-      styleText(candidate) === element.textContent && sameAttributes(candidate, element))
+      !(state.fontStyle && isFontStyle(candidate)) && sameAttributes(candidate, element) && styleText(candidate) === element.textContent)
     return expected.length === 1 && matches.length === 1 ? matches[0] : null
   }
   function rules(sheet: CSSStyleSheet): string {

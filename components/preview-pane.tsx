@@ -134,6 +134,8 @@ export default function PreviewPane({
     const initial = initialDisplay.current?.scope === scope ? initialDisplay.current : null
     if (!initial) initialDisplay.current = null
     const slots: [PreviewSlot | null, PreviewSlot | null] = [initial?.slots[0] ? { ...initial.slots[0] } : null, null]
+    const lastMountUrl: [string | null, string | null] = [slots[0]?.mountUrl ?? null, null]
+    let bustNext = false
     let front = initial?.front ?? null
     let desired = slots[0]?.requestedRevision ?? 0
     let error: string | null = null
@@ -209,11 +211,15 @@ export default function PreviewPane({
         return
       }
       const index = front == null ? 0 : 1 - front
-      // Never reuse a URL as evidence of document identity, including after a hot
-      // patch. A distinct mount URL also rejects queued messages from the old page
-      // in this slot's (stable) WindowProxy.
+      const base = urlFor(revision)
+      // Keep the revision URL cacheable for normal loads; append a distinct mount
+      // token on explicit retries or when a slot would repeat its previous URL so
+      // the iframe reloads and rejects queued messages from the old page.
+      const mountUrl = bustNext || lastMountUrl[index] === base ? `${base}&mount=${crypto.randomUUID()}` : base
+      bustNext = false
+      lastMountUrl[index] = mountUrl
       slots[index] = {
-        mountUrl: `${urlFor(revision)}&mount=${crypto.randomUUID()}`,
+        mountUrl,
         requestedRevision: revision, appliedRevision: null, documentId: null, updateReady: false,
       }
       loading = index
@@ -230,7 +236,15 @@ export default function PreviewPane({
         return
       }
       // A legacy wrapper can confirm a full load, but cannot advertise hot updates.
-      if (shown && (shown.appliedRevision ?? shown.requestedRevision) >= desired) return
+      if (shown && (shown.appliedRevision ?? shown.requestedRevision) >= desired) {
+        bustNext = false
+        return
+      }
+      if (shown && (viewing != null || !shown.updateReady || !shown.documentId)) {
+        loadFull(desired)
+        return
+      }
+      bustNext = false
       const next: PreviewAttempt = {
         revision: desired, controller: new AbortController(), timer: null,
         requestId: crypto.randomUUID(), posted: null,
@@ -314,12 +328,14 @@ export default function PreviewPane({
         front = null
         desired = 0
         error = null
+        bustNext = false
         initialDisplay.current = null
         publish()
         return
       }
       const newest = viewing == null ? Math.max(desired, target) : target
       if (newest === desired && !again) return
+      if (again) bustNext = true
       desired = newest
       error = null
       if (attempt?.posted) {
@@ -390,6 +406,7 @@ export default function PreviewPane({
           }
           void pump()
         } else if (data.status === 'reload') {
+          slot.updateReady = false
           // Read latest again: a newer publish can have arrived during preparation.
           loadFull(Math.max(desired, data.revision))
         } else if (superseded) {

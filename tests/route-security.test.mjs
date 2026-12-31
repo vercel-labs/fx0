@@ -756,11 +756,13 @@ test('the browser keeps a preview only when its URL names the revision that is l
   assert.equal(current.headers.get('cache-control'), 'private, no-cache')
   const etag = current.headers.get('etag')
   assert.ok(etag, 'the live revision carries a validator')
-  // A kept copy revalidates through the session check and costs an empty 304.
-  const revalidate = request('artifact-frame', 'GET', own, undefined, 'null')
-  const unchanged = await routes['artifact-frame'].GET(new Request(`${revalidate.url}&v=2`, { headers: { ...Object.fromEntries(revalidate.headers), 'if-none-match': etag } }))
-  assert.equal(unchanged.status, 304)
-  assert.equal(await unchanged.text(), '')
+  // A kept copy revalidates through the session check and costs an empty 304, including weak/list ETags.
+  for (const header of [etag, `W/${etag}`, `"other:1", W/${etag}`]) {
+    const revalidate = request('artifact-frame', 'GET', own, undefined, 'null')
+    const unchanged = await routes['artifact-frame'].GET(new Request(`${revalidate.url}&v=2`, { headers: { ...Object.fromEntries(revalidate.headers), 'if-none-match': header } }))
+    assert.equal(unchanged.status, 304, header)
+    assert.equal(await unchanged.text(), '')
+  }
   // The live design moved on, or the page names none: the bytes may not be v, so nothing is kept.
   for (const query of ['&v=1', '&v=3', '', '&v=abc']) {
     assert.equal((await frame(query)).headers.get('cache-control'), 'private, no-store', query || 'no v')
@@ -783,18 +785,34 @@ test('font previews retry after a transient failure even when the browser sends 
   const fallback = await load()
   assert.equal(fallback.status, 200)
   assert.doesNotMatch(await fallback.text(), /font-family:RecoveredFont/)
-  const oldEtag = fallback.headers.get('etag') ?? `"${own}:2"`
-  s.fontFailure = false
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const recovered = await load(oldEtag)
-    assert.equal(recovered.status, 200, 'never return an early 304 before resolving fonts')
-    assert.match(await recovered.text(), /font-family:RecoveredFont/)
-    assert.equal(recovered.headers.get('etag'), null)
-    assert.equal(recovered.headers.get('cache-control'), 'private, no-store')
-  }
-  assert.equal(s.fontRequests.length, 3)
   assert.equal(fallback.headers.get('etag'), null)
   assert.equal(fallback.headers.get('cache-control'), 'private, no-store')
+  const oldEtag = `"${own}:2"`
+  s.fontFailure = false
+  const recovered = await load(oldEtag)
+  assert.equal(recovered.status, 200, 'never return an early 304 before resolving fonts')
+  assert.match(await recovered.text(), /font-family:RecoveredFont/)
+  const fontEtag = recovered.headers.get('etag')
+  assert.ok(fontEtag && fontEtag !== oldEtag, 'cleanly resolved fonts carry a font-hashed validator')
+  assert.equal(recovered.headers.get('cache-control'), 'private, no-cache')
+  // Matching the font-hashed validator (including weak/list form) returns 304.
+  const cached = await load(`"stale:2", W/${fontEtag}`)
+  assert.equal(cached.status, 304)
+  assert.equal(await cached.text(), '')
+  // When resolved font CSS changes, the old font ETag misses and returns the updated font.
+  s.fontCss = '@font-face{font-family:UpdatedFont;src:url(data:font/woff2;base64,d09GMg==)}'
+  const updated = await load(fontEtag)
+  assert.equal(updated.status, 200)
+  assert.match(await updated.text(), /font-family:UpdatedFont/)
+  assert.notEqual(updated.headers.get('etag'), fontEtag)
+  // A subsequent font failure never returns 304 and drops back to no-store.
+  s.fontFailure = true
+  const failedAgain = await load(updated.headers.get('etag'))
+  assert.equal(failedAgain.status, 200)
+  assert.doesNotMatch(await failedAgain.text(), /font-family:UpdatedFont/)
+  assert.equal(failedAgain.headers.get('etag'), null)
+  assert.equal(failedAgain.headers.get('cache-control'), 'private, no-store')
+  assert.equal(s.fontRequests.length, 5)
 })
 
 test('preview update data names the actual revision, never shares HTML validators, and contains no host bootstrap', async () => {
