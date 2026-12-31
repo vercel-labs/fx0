@@ -1,5 +1,5 @@
 // @ts-expect-error Node strip-types tests require the source extension.
-import { prefixed, emitLive } from './journal.ts'
+import { prefixed, emitLive, evalScript } from './journal.ts'
 import { Redis } from '@upstash/redis'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { createDraftBatch } from './design-draft.ts'
@@ -63,48 +63,55 @@ redis.call('DEL', KEYS[4])
 return 1
 `
 const READ = `
-local id = redis.call('HGET', KEYS[3], 'id')
+local meta = redis.call('HMGET', KEYS[3], 'id', 'closed')
+local id = meta[1]
 if not id then return false end
-local closed = redis.call('HGET', KEYS[3], 'closed') == '1'
+local closed = meta[2] == '1'
+if closed and id == ARGV[1] and ARGV[3] == '1' then return 1 end
+if closed then
+  local info = redis.call('HMGET', KEYS[3], 'published', 'revision', 'turnId', 'base')
+  return cjson.encode({id=id, closed=true, published=info[1] == '1', count=0, revision=tonumber(info[2]), turnId=tonumber(info[3]), base=tonumber(info[4])})
+end
 local count = redis.call('LLEN', KEYS[4])
 local start = id == ARGV[1] and tonumber(ARGV[2]) or 0
-if id == ARGV[1] and start == count and not closed then return cjson.encode({unchanged=true}) end
+if id == ARGV[1] and start == count then return 1 end
 local chunks = redis.call('LRANGE', KEYS[4], start, -1)
-return cjson.encode({id=id, closed=closed, published=redis.call('HGET', KEYS[3], 'published') == '1', count=count, revision=tonumber(redis.call('HGET', KEYS[3], 'revision')), turnId=tonumber(redis.call('HGET', KEYS[3], 'turnId')), base=tonumber(redis.call('HGET', KEYS[3], 'base')), chunks=chunks})
+local info = redis.call('HMGET', KEYS[3], 'published', 'revision', 'turnId', 'base')
+return cjson.encode({id=id, closed=false, published=info[1] == '1', count=count, revision=tonumber(info[2]), turnId=tonumber(info[3]), base=tonumber(info[4]), chunks=chunks})
 `
 
 export interface DraftCursor { id: string; count: number; closed: boolean; revision: number; turnId: number; base: number }
 
 export async function reserveDraft(chatId: string, requestId: string, turnId: number): Promise<number | null> {
-  const base = await redis().eval(RESERVE, keys(chatId), [requestId, turnId])
+  const base = await evalScript<unknown>(RESERVE, keys(chatId), [requestId, String(turnId)], redis())
   return base === false || base === null ? null : Number(base)
 }
 
 export async function beginDraft(chatId: string, id: string, callId: string, turnId: number, base: number, requestId: string): Promise<number> {
-  return Number(await redis().eval(BEGIN, keys(chatId), [id, turnId, base, callId, TTL_MS, requestId]))
+  return Number(await evalScript<unknown>(BEGIN, keys(chatId), [id, String(turnId), String(base), callId, String(TTL_MS), requestId], redis()))
 }
 
 export async function appendDraft(chatId: string, id: string, offset: number, delta: string): Promise<boolean> {
-  return Number(await redis().eval(APPEND, keys(chatId), [id, JSON.stringify({ offset, delta }), Buffer.byteLength(delta), MAX_BYTES, TTL_MS])) === 1
+  return Number(await evalScript<unknown>(APPEND, keys(chatId), [id, JSON.stringify({ offset, delta }), String(Buffer.byteLength(delta)), String(MAX_BYTES), String(TTL_MS)], redis())) === 1
 }
 
 export async function closeDraft(chatId: string, id: string): Promise<void> {
-  await redis().eval(CLOSE, keys(chatId), [id])
+  await evalScript<unknown>(CLOSE, keys(chatId), [id], redis())
 }
 
 export async function closeDraftCall(chatId: string, callId: string): Promise<void> {
-  await redis().eval(CLOSE_CALL, keys(chatId), [callId])
+  await evalScript<unknown>(CLOSE_CALL, keys(chatId), [callId], redis())
 }
 
 export async function readDraft(chatId: string, cursor?: DraftCursor): Promise<{ item: StreamItem; cursor: DraftCursor } | null> {
-  const raw = await redis().eval<unknown[], unknown>(READ, keys(chatId), [cursor?.id ?? '', cursor?.count ?? 0])
+  const raw = await evalScript<unknown>(READ, keys(chatId), [cursor?.id ?? '', String(cursor?.count ?? 0), cursor?.closed ? '1' : '0'], redis())
+  if (raw === 1) return null
   if (!raw) return cursor && !cursor.closed ? {
     cursor: { ...cursor, closed: true },
     item: { type: 'design_draft', draftId: cursor.id, draftRevision: cursor.revision,
       turnId: cursor.turnId, artifactRevision: cursor.base, draftClosed: true },
   } : null
-  const value = typeof raw === 'string' ? JSON.parse(raw) : raw as { id: string; closed: boolean; published: boolean; count: number; revision: number; turnId: number; base: number; chunks: string[]; unchanged?: boolean }
-  if (value.unchanged) return null
+  const value = typeof raw === 'string' ? JSON.parse(raw) : raw as { id: string; closed: boolean; published: boolean; count: number; revision: number; turnId: number; base: number; chunks?: string[] }
   if (cursor && cursor.id === value.id && cursor.closed && value.closed) return null
   const chunks: { offset: number; delta: string }[] = Array.isArray(value.chunks) ? value.chunks.map((c: string) => JSON.parse(c)) : []
   return {
@@ -131,9 +138,20 @@ export async function storedDraftObserver(chatId: string, turnId: number): Promi
     }
     if (!call.revision || stopped) return
     try {
-      if (await appendDraft(chatId, call.id, call.offset, delta)) {
+      const offset = call.offset
+      if (await appendDraft(chatId, call.id, offset, delta)) {
         call.offset += delta.length
-        emitLive(chatId, { type: 'design_draft' })
+        emitLive(chatId, {
+          type: 'design_draft',
+          draftId: call.id,
+          draftRevision: call.revision,
+          turnId,
+          artifactRevision: base,
+          draftClosed: false,
+          draftPublished: false,
+          draftOffset: offset,
+          delta,
+        })
         return
       }
     } catch { /* An unacknowledged write is ambiguous; never continue past it. */ }

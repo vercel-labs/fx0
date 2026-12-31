@@ -31,7 +31,6 @@ export const GET = withSessionRoute(async (request, { id: sessionId, host }) => 
     headers: {
       'content-type': 'text/event-stream',
       'cache-control': 'no-store',
-      connection: 'keep-alive',
       'x-accel-buffering': 'no',
     },
   })
