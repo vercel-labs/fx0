@@ -1,7 +1,7 @@
 import { resolveGrantedTeam } from '../../../lib/auth'
 import { withUserRoute } from '../../../lib/route-auth'
 
-export const maxDuration = 30
+export const maxDuration = 800
 
 // Gateway rejections are about the team, not the fx0 session. They
 // map to 4xx/5xx that never read as 401/403, which would sign the UI out.

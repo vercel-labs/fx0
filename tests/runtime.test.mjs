@@ -845,3 +845,25 @@ test('a message that joins the running turn is shown as part of that turn', () =
   )
   assert.deepEqual(projector.itemsOf({ type: 'user_message', messageId: 'm2', text: 'no id' }, 5), [], 'steering fx0 did not send is skipped')
 })
+
+test('warmChat runs hydrateSession and agent().newSessionId() in parallel', async (t) => {
+  const f = fixture(t, { preferredModel: 'test/warm', libfxSessionId: null })
+  const host = boundHost('warm-chat')
+  let releaseRead
+  f.journal.readSession = () => new Promise((resolve) => { releaseRead = () => resolve(f.stored) })
+  let newSessionCalled = false
+  const origCreate = f.libfx.createFxAgent
+  f.libfx.createFxAgent = (options) => {
+    const created = origCreate(options)
+    return {
+      ...created,
+      newSessionId: async () => { newSessionCalled = true; return created.newSessionId() },
+    }
+  }
+  const warming = runtime.warmChat(host)
+  await until(() => newSessionCalled, 'newSessionId started before readSession resolved')
+  assert.equal(newSessionCalled, true)
+  releaseRead()
+  await warming
+  assert.equal(host.preferredModel, 'test/warm')
+})
