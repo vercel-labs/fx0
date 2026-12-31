@@ -17,7 +17,9 @@ import { BLANK_IMAGE, DESIGN_ARTIFACT_EMBEDDED_CSP, MAX_DESIGN_ARTIFACT_BYTES, r
 import { loadRemoteImage, markRemoteImages, MAX_REMOTE_IMAGES } from '../lib/remote-image.ts'
 import { artifactImageSrc, verifyArtifactImage } from '../lib/artifact-image.ts'
 import { sniffImageType } from '../lib/image-sniff.ts'
-import { MAX_IMAGE_FETCH_BYTES } from '../lib/public-fetch.ts'
+import { clearPublicFetchCaches, MAX_IMAGE_FETCH_BYTES } from '../lib/public-fetch.ts'
+
+test.beforeEach(clearPublicFetchCaches)
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
 const PNG_URL = `data:image/png;base64,${PNG.toString('base64')}`
@@ -152,6 +154,7 @@ test('embedded designs need no network: the CSP stays data-only', () => {
 // The upstream: DNS and https.request are faked, the way tests/public-fetch.test.mjs does.
 const PUBLIC_IP = '93.184.216.34'
 function upstream(t, replies, address = PUBLIC_IP) {
+  clearPublicFetchCaches()
   const requests = []
   t.mock.method(dns, 'lookup', async () => [{ address, family: 4 }])
   t.mock.method(https, 'request', (url, options, callback) => {
@@ -248,4 +251,36 @@ test('prefetching scans again once the spacing has passed, and does nothing with
   t.after(() => { delete process.env.FX0_REMOTE_IMAGES })
   const inner = { delta() {} }
   assert.equal(prefetchRemoteImages(inner), inner)
+})
+
+test('markRemoteImages preserves remote=false semantics in a single pass', () => {
+  const asset = 'fx0-asset:' + 'a'.repeat(24)
+  const remoteOnly = doc('<img src="https://example.com/a.png">')
+  assert.deepEqual(markRemoteImages(remoteOnly, NONCE, { remote: false }), { html: remoteOnly, images: [] })
+
+  const mixed = doc(`<img src="https://example.com/a.png"><img src="${asset}"><img src="${asset}">`)
+  const marked = markRemoteImages(mixed, NONCE, { remote: false })
+  assert.deepEqual(marked.images, [{ marker: `fx0-image-${NONCE}-0`, url: asset }])
+  assert.ok(marked.html.includes(`<img src="${BLANK_IMAGE}">`))
+  assert.equal(marked.html.split(`fx0-image-${NONCE}-0`).length - 1, 2)
+})
+
+test('prefetchRemoteImages loads fonts alongside images and skips stale scans after abort or end', async () => {
+  const { prefetchRemoteImages } = await import('../lib/remote-image-cache.ts')
+  const images = []
+  const fonts = []
+  const fontUrl = 'https://fonts.googleapis.com/css2?family=Inter&display=swap'
+  const observer = prefetchRemoteImages(undefined, async (url) => { images.push(url); return PNG_URL }, async (url) => { fonts.push(url); return '' })
+  observer.delta('call', `<!doctype html><html><head><link rel="stylesheet" href="${fontUrl}"></head><body><img src="https://example.com/one.png"></body></html>`)
+  await observer.end('call')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(images, ['https://example.com/one.png'])
+  assert.deepEqual(fonts, [fontUrl])
+
+  const afterAbort = []
+  const aborted = prefetchRemoteImages(undefined, async (url) => { afterAbort.push(url); return PNG_URL }, async () => '')
+  aborted.delta('call', '<img src="https://example.com/aborted.png">')
+  await aborted.abort()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(afterAbort, [])
 })

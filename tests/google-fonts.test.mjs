@@ -8,7 +8,9 @@ import { googleFontStylesheets, inlineGoogleFonts, MAX_FONT_STYLESHEETS, rewrite
 import { compileGoogleFontCss, embedGoogleFonts, loadGoogleFontCss, MAX_EMBEDDED_FONT_BYTES, MAX_FONT_FILES, resolveGoogleFonts } from '../lib/google-fonts.ts'
 import { MAX_EMBEDDED_FONT_CSS_LENGTH } from '../lib/preview-update.ts'
 import { markRemoteImages } from '../lib/remote-image.ts'
-import { fetchGoogleFontFile, fetchGoogleFontsStylesheet } from '../lib/public-fetch.ts'
+import { clearPublicFetchCaches, fetchGoogleFontFile, fetchGoogleFontsStylesheet } from '../lib/public-fetch.ts'
+
+test.beforeEach(clearPublicFetchCaches)
 
 const doc = (body, head = '') => `<!doctype html><html><head>${head}</head><body>${body}</body></html>`
 const INTER = 'https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap'
@@ -130,6 +132,7 @@ test('a stylesheet that fails is left out and the rest still embed', async () =>
 
 // All transport tests are local mocks: no network connection or DNS query is made.
 function transport(t, replies) {
+  clearPublicFetchCaches()
   const requests = []
   const lookups = t.mock.method(dns, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
   t.mock.method(https, 'request', (url, options, callback) => {
@@ -171,7 +174,8 @@ test('same-origin font redirects work and retain DNS pinning and a browser user 
   assert.equal(requests.length, 2)
   assert.equal(requests[1].url, 'https://fonts.googleapis.com/css2?family=Inter')
   assert.match(requests[1].options.headers['user-agent'], /Chrome/)
-  assert.equal(requests[1].options.agent, false)
+  assert.ok(requests[1].options.agent instanceof https.Agent)
+  assert.equal(requests[1].options.agent.options.keepAlive, true)
   requests[1].options.lookup('fonts.googleapis.com', { all: true }, (error, addresses) => {
     assert.equal(error, null)
     assert.deepEqual(addresses, [{ address: '93.184.216.34', family: 4 }])
@@ -225,4 +229,36 @@ test('compileGoogleFontCss scans comment-heavy input in linear time', async () =
   const css = await compileGoogleFontCss(evil, async () => Buffer.from('wOF2'))
   assert.ok(performance.now() - start < 250)
   assert.match(css, /font-family:"Inter"/)
+})
+
+test('loadGoogleFontCss fails fast on a font error, aborts siblings, and skips later batches', async (t) => {
+  const css = Array.from({ length: 8 }, (_, i) => `/* latin */ @font-face {font-family:'F${i}';src:url(https://fonts.gstatic.com/s/f${i}.woff2) format('woff2');}`).join('')
+  const requests = []
+  t.mock.method(dns, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
+  t.mock.method(https, 'request', (url, options, callback) => {
+    const request = new EventEmitter()
+    request.end = () => {
+      if (url.hostname === 'fonts.googleapis.com') {
+        queueMicrotask(() => callback(Object.assign(Readable.from([Buffer.from(css)]), { statusCode: 200, headers: { 'content-type': 'text/css' } })))
+      } else if (url.pathname.endsWith('f0.woff2')) {
+        queueMicrotask(() => callback(Object.assign(Readable.from([]), { statusCode: 502, headers: {} })))
+      } else {
+        // Sibling stays pending until aborted by fail-fast.
+        options.signal.addEventListener('abort', () => request.emit('error', options.signal.reason), { once: true })
+      }
+    }
+    requests.push({ url: url.href, options })
+    return request
+  })
+
+  await assert.rejects(loadGoogleFontCss(INTER), /Google Fonts download incomplete/)
+  assert.equal(requests.length, 5, '1 stylesheet + first batch of 4 only; second batch never starts')
+  assert.equal(requests[1].options.signal.aborted, true, 'shared signal is aborted for in-flight siblings')
+
+  // compileGoogleFontCss skips all downloads when its signal is already aborted.
+  const aborted = new AbortController()
+  aborted.abort()
+  let calls = 0
+  assert.equal(await compileGoogleFontCss(css, async () => { calls++; return WOFF2 }, { signal: aborted.signal }), '')
+  assert.equal(calls, 0)
 })

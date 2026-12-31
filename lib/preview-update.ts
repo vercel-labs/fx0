@@ -35,6 +35,8 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
   const sourceLimit = 512 * 1024
   const renderLimit = 8 * 1024 * 1024
   const textTags = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'span', 'li', 'button', 'a', 'label'])
+  const parser = new DOMParser()
+  const encoder = new TextEncoder()
   type Snapshot = {
     source: Document
     render: Document
@@ -87,20 +89,35 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
   function bounded(source: unknown, render: unknown): source is string {
     return typeof source === 'string' && source.length <= sourceLimit &&
       typeof render === 'string' && render.length <= renderLimit &&
-      new TextEncoder().encode(source).byteLength <= sourceLimit
+      (source.length * 3 <= sourceLimit || encoder.encode(source).byteLength <= sourceLimit)
   }
   function snapshot(source: string, render: string): Snapshot {
-    const parser = new DOMParser()
+    const identical = source === render
+    const sourceDoc = parser.parseFromString(source, 'text/html')
+    const renderDoc = identical ? sourceDoc : parser.parseFromString(render, 'text/html')
     const result: Snapshot = {
-      source: parser.parseFromString(source, 'text/html'),
-      render: parser.parseFromString(render, 'text/html'),
+      source: sourceDoc,
+      render: renderDoc,
       authored: new Map(), ids: new Map(), fontStyle: null, fontCss: null,
     }
-    if (result.source.doctype?.name !== 'html' || result.render.doctype?.name !== 'html') reject('missing-doctype')
+    if (sourceDoc.doctype?.name !== 'html' || (!identical && renderDoc.doctype?.name !== 'html')) reject('missing-doctype')
+    if (identical) {
+      function index(node: Node): void {
+        if (node.nodeType === 1) {
+          const element = node as Element
+          result.authored.set(element, element)
+          if (element.id) result.ids.set(element.id, result.ids.has(element.id) ? null : element)
+          if (isStyle(element) && textOnly(element)) return
+        }
+        for (const child of children(node)) index(child)
+      }
+      index(sourceDoc)
+      return result
+    }
     const headFontStyles = (head: HTMLHeadElement | null) =>
       head ? children(head).filter(node => node.nodeType === 1 && isFontStyle(node as Element)) : []
-    const sourceFonts = headFontStyles(result.source.head)
-    const renderFonts = headFontStyles(result.render.head)
+    const sourceFonts = headFontStyles(sourceDoc.head)
+    const renderFonts = headFontStyles(renderDoc.head)
     if (renderFonts.length > sourceFonts.length) {
       if (sourceFonts.length > 0 || renderFonts.length > 1) reject('source-render-shape-mismatch')
       result.fontStyle = renderFonts[0] as Element
@@ -116,11 +133,11 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
         if (isStyle(authored) && textOnly(authored) && textOnly(rendered)) return
       }
       const left = children(a)
-      const right = b === result.render.head && result.fontStyle ? children(b).filter(node => node !== result.fontStyle) : children(b)
+      const right = b === renderDoc.head && result.fontStyle ? children(b).filter(node => node !== result.fontStyle) : children(b)
       if (left.length !== right.length) reject('source-render-shape-mismatch')
       left.forEach((node, index) => pair(node, right[index]))
     }
-    pair(result.source, result.render)
+    pair(sourceDoc, renderDoc)
     return result
   }
   function editable(element: Element): boolean {
@@ -347,7 +364,9 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
     try {
       const next = snapshot(data.sourceHtml, data.renderHtml)
       const changes: Change[] = [], successors = new Map<Element, Element>()
-      compare(baseline, next, false, changes, successors)
+      if (baseline.source !== baseline.render || next.source !== next.render) {
+        compare(baseline, next, false, changes, successors)
+      }
       // Even an authored no-op must account for every fully embedded render difference.
       compare(baseline, next, true, changes, successors)
       const operations = preflight(changes, baseline)

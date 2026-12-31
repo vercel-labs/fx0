@@ -2,6 +2,8 @@ import http from 'node:http'
 import https from 'node:https'
 import dns from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
+import type { Duplex } from 'node:stream'
+import { createBrotliDecompress, createGunzip } from 'node:zlib'
 
 // web_fetch takes its URL from the model, and the model takes it from whatever it
 // read. So a fetch may only reach public addresses: every address a host resolves
@@ -11,6 +13,24 @@ import { BlockList, isIP } from 'node:net'
 
 export const MAX_FETCH_BYTES = 1024 * 1024
 const MAX_REDIRECTS = 5
+const DNS_CACHE_MAX = 256
+const DNS_CACHE_TTL_MS = 30_000
+const NEGATIVE_CACHE_MAX = 128
+const NEGATIVE_CACHE_TTL_MS = 15_000
+const MAX_NEGATIVE_CACHE_KEY_LENGTH = 4096
+const ZLIB_CHUNK_BYTES = 16 * 1024
+const AGENT_OPTIONS = {
+  keepAlive: true,
+  maxSockets: 32,
+  maxTotalSockets: 128,
+  maxFreeSockets: 16,
+  timeout: 30_000,
+} as const
+// Matches lib/tools.ts TEXT_TYPE so binary responses skip buffering in fetchPublicText
+// while still letting web_fetch return its content-type error message.
+const TEXT_TYPE = /^(?:text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:json|xml|javascript|ecmascript)\b)/i
+const CSS_TYPE = /^text\/css\b/i
+const WOFF2_TYPE = /^(?:font\/woff2|application\/(?:x-)?font-woff2|application\/octet-stream|binary\/octet-stream)\b/i
 const denied = new BlockList()
 for (const [ip, prefix] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
@@ -32,7 +52,122 @@ export function isPublicAddress(address: string): boolean {
   return family === 6 && globalV6.check(address, 'ipv6') && !denied.check(address, 'ipv6')
 }
 
-export async function publicDestination(input: string, resolve = dns.lookup) {
+type ResolvedAddress = { address: string; family: number }
+type LookupAll = (hostname: string, options: { all: true }) => Promise<readonly ResolvedAddress[]>
+
+interface CacheEntry<T> {
+  value: T
+  expiresAt: number
+}
+
+const dnsCache = new Map<string, CacheEntry<readonly ResolvedAddress[]>>()
+const negativeCache = new Map<string, CacheEntry<string>>()
+
+function cacheGet<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  const entry = cache.get(key)
+  if (!entry) return undefined
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key)
+    return undefined
+  }
+  cache.delete(key)
+  cache.set(key, entry)
+  return entry.value
+}
+
+function cacheSet<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T, max: number, ttlMs: number): void {
+  cache.delete(key)
+  if (cache.size >= max) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs })
+}
+
+export function clearPublicFetchCaches(): void {
+  dnsCache.clear()
+  negativeCache.clear()
+}
+
+async function cachedDnsLookup(hostname: string, options: { all: true }): Promise<readonly ResolvedAddress[]> {
+  const key = hostname.toLowerCase()
+  const cached = cacheGet(dnsCache, key)
+  if (cached) return cached
+  const addresses = await dns.lookup(hostname, options)
+  if (addresses.length > 0 && addresses.every(({ address }) => isPublicAddress(address))) {
+    cacheSet(dnsCache, key, addresses, DNS_CACHE_MAX, DNS_CACHE_TTL_MS)
+  }
+  return addresses
+}
+
+async function fetchWithNegativeCache<T>(key: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  const cachedError = key.length <= MAX_NEGATIVE_CACHE_KEY_LENGTH ? cacheGet(negativeCache, key) : undefined
+  if (cachedError !== undefined) throw new Error(cachedError)
+  try {
+    return await fn()
+  } catch (error) {
+    if (!signal.aborted && key.length <= MAX_NEGATIVE_CACHE_KEY_LENGTH) {
+      cacheSet(negativeCache, key, error instanceof Error ? error.message : 'Fetch failed', NEGATIVE_CACHE_MAX, NEGATIVE_CACHE_TTL_MS)
+    }
+    throw error
+  }
+}
+
+const PINNED_ADDRESS = Symbol('pinnedAddress')
+
+interface PinnedOptions {
+  [PINNED_ADDRESS]?: string
+  autoSelectFamily?: boolean
+}
+
+function assertPinnedPublic(options: (http.ClientRequestArgs & PinnedOptions) | undefined): string {
+  const pinned = options?.[PINNED_ADDRESS]
+  if (!pinned || !isPublicAddress(pinned)) throw new Error('Non-public address')
+  const rawHost = typeof options?.host === 'string' ? options.host : typeof options?.hostname === 'string' ? options.hostname : ''
+  const host = rawHost.replace(/^\[|\]$/g, '')
+  if (host && isIP(host) && host !== pinned) throw new Error('Non-public address')
+  return pinned
+}
+
+function assertPinnedConnection(options: http.ClientRequestArgs & PinnedOptions): void {
+  assertPinnedPublic(options)
+  const rawHost = typeof options.host === 'string' ? options.host : typeof options.hostname === 'string' ? options.hostname : ''
+  const host = rawHost.replace(/^\[|\]$/g, '')
+  if (!isIP(host) && typeof options.lookup !== 'function') throw new Error('DNS lookup must be pinned')
+}
+
+// Keep-alive pools keyed strictly by the already-validated public IP (and TLS SNI for HTTPS)
+// so a socket opened for one resolved IP can never be reused for another.
+class PinnedHttpAgent extends http.Agent {
+  getName(options?: http.ClientRequestArgs): string {
+    const pinned = assertPinnedPublic(options as (http.ClientRequestArgs & PinnedOptions) | undefined)
+    return `${super.getName(options)}:[${pinned}]`
+  }
+
+  createConnection(options: http.ClientRequestArgs, callback?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
+    assertPinnedConnection(options as http.ClientRequestArgs & PinnedOptions)
+    return super.createConnection(options, callback)
+  }
+}
+
+class PinnedHttpsAgent extends https.Agent {
+  getName(options?: https.RequestOptions): string {
+    const pinned = assertPinnedPublic(options as (http.ClientRequestArgs & PinnedOptions) | undefined)
+    const servername = typeof options?.servername === 'string' ? options.servername : ''
+    return `${super.getName(options)}:[${pinned}]:${servername}`
+  }
+
+  createConnection(options: https.RequestOptions, callback?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
+    assertPinnedConnection(options as http.ClientRequestArgs & PinnedOptions)
+    return super.createConnection(options, callback)
+  }
+}
+
+const httpAgent = new PinnedHttpAgent(AGENT_OPTIONS)
+const httpsAgent = new PinnedHttpsAgent(AGENT_OPTIONS)
+
+export async function publicDestination(input: string, resolve: LookupAll = dns.lookup) {
   const url = new URL(input)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid public URL')
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
@@ -47,19 +182,34 @@ export async function publicDestination(input: string, resolve = dns.lookup) {
 // base64 data: URL in one Runtime Cache entry, which holds at most 2 MB.
 export const MAX_IMAGE_FETCH_BYTES = 1.25 * 1024 * 1024
 
-interface FetchOptions { maxBytes: number; httpsOnly?: boolean; accept?: string; userAgent?: string; allowedOrigin?: string }
+interface FetchOptions {
+  maxBytes: number
+  httpsOnly?: boolean
+  accept?: string
+  userAgent?: string
+  allowedOrigin?: string
+  statusError?: string
+  allowedContentType?: RegExp
+  contentTypeError?: string
+  emptyBodyOnDisallowedType?: boolean
+}
 
 export async function fetchPublicText(input: string, signal: AbortSignal) {
-  const { status, url, body, contentType } = await fetchPublic(input, signal, { maxBytes: MAX_FETCH_BYTES })
+  const { status, url, body, contentType } = await fetchPublic(input, signal, {
+    maxBytes: MAX_FETCH_BYTES,
+    allowedContentType: TEXT_TYPE,
+    emptyBodyOnDisallowedType: true,
+  })
   return { status, url, raw: body.toString('utf8'), contentType }
 }
 
 export async function fetchPublicImage(input: string, signal: AbortSignal) {
-  const response = await fetchPublic(input, signal, {
-    maxBytes: MAX_IMAGE_FETCH_BYTES, httpsOnly: true, accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif',
-  })
-  if (response.status < 200 || response.status > 299) throw new Error('Image request failed')
-  return response
+  return fetchWithNegativeCache(`image:${input}`, signal, () => fetchPublic(input, signal, {
+    maxBytes: MAX_IMAGE_FETCH_BYTES,
+    httpsOnly: true,
+    accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif',
+    statusError: 'Image request failed',
+  }))
 }
 
 // Google Fonts a design names (lib/google-fonts.ts). Google serves woff2 only to browsers
@@ -68,23 +218,111 @@ export const MAX_FONT_FETCH_BYTES = 256 * 1024
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
 
 export async function fetchGoogleFontsStylesheet(input: string, signal: AbortSignal): Promise<string> {
-  const { body } = await fetchGoogleFonts(input, 'fonts.googleapis.com', signal, { maxBytes: MAX_FETCH_BYTES, accept: 'text/css,*/*;q=0.1' })
-  return body.toString('utf8')
+  assertGoogleFontsOrigin(input, 'fonts.googleapis.com')
+  return fetchWithNegativeCache(`font-css:${input}`, signal, async () => {
+    const { body } = await fetchGoogleFonts(input, 'fonts.googleapis.com', signal, {
+      maxBytes: MAX_FETCH_BYTES,
+      accept: 'text/css,*/*;q=0.1',
+      allowedContentType: CSS_TYPE,
+      contentTypeError: 'Font request failed',
+    })
+    return body.toString('utf8')
+  })
 }
 
 /** One woff2 font file; throws for anything else. */
 export async function fetchGoogleFontFile(input: string, signal: AbortSignal): Promise<Buffer> {
-  const { body } = await fetchGoogleFonts(input, 'fonts.gstatic.com', signal, { maxBytes: MAX_FONT_FETCH_BYTES, accept: 'font/woff2' })
-  if (body.subarray(0, 4).toString('latin1') !== 'wOF2') throw new Error('Not a woff2 font')
-  return body
+  assertGoogleFontsOrigin(input, 'fonts.gstatic.com')
+  return fetchWithNegativeCache(`font-file:${input}`, signal, async () => {
+    const { body } = await fetchGoogleFonts(input, 'fonts.gstatic.com', signal, {
+      maxBytes: MAX_FONT_FETCH_BYTES,
+      accept: 'font/woff2',
+      allowedContentType: WOFF2_TYPE,
+      contentTypeError: 'Not a woff2 font',
+    })
+    if (body.subarray(0, 4).toString('latin1') !== 'wOF2') throw new Error('Not a woff2 font')
+    return body
+  })
+}
+
+function assertGoogleFontsOrigin(input: string, host: string): string {
+  const allowedOrigin = `https://${host}`
+  if (new URL(input).origin !== allowedOrigin) throw new Error('Not a Google Fonts URL')
+  return allowedOrigin
 }
 
 async function fetchGoogleFonts(input: string, host: string, signal: AbortSignal, options: FetchOptions) {
-  const allowedOrigin = `https://${host}`
-  if (new URL(input).origin !== allowedOrigin) throw new Error('Not a Google Fonts URL')
-  const response = await fetchPublic(input, signal, { ...options, httpsOnly: true, userAgent: BROWSER_USER_AGENT, allowedOrigin })
-  if (response.status < 200 || response.status > 299) throw new Error('Font request failed')
-  return response
+  const allowedOrigin = assertGoogleFontsOrigin(input, host)
+  return fetchPublic(input, signal, {
+    ...options,
+    httpsOnly: true,
+    userAgent: BROWSER_USER_AGENT,
+    allowedOrigin,
+    statusError: 'Font request failed',
+  })
+}
+
+async function readResponseBody(response: http.IncomingMessage, maxBytes: number, encoding: 'identity' | 'gzip' | 'br'): Promise<Buffer> {
+  if (encoding === 'identity') {
+    const chunks: Buffer[] = []
+    let bytes = 0
+    for await (const chunk of response) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buffer.length
+      if (bytes > maxBytes) throw new Error('Response too large')
+      chunks.push(buffer)
+    }
+    return Buffer.concat(chunks, bytes)
+  }
+  // Streaming zlib decoders ignore maxOutputLength, so bound chunkSize and enforce maxBytes
+  // on both compressed and decompressed bytes, destroying both streams immediately on overflow.
+  const decoder = encoding === 'gzip'
+    ? createGunzip({ chunkSize: ZLIB_CHUNK_BYTES })
+    : createBrotliDecompress({ chunkSize: ZLIB_CHUNK_BYTES })
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let compressed = 0
+    let decompressed = 0
+    let settled = false
+    const fail = (error: unknown) => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      response.unpipe(decoder)
+      decoder.destroy()
+      response.destroy()
+      reject(error)
+    }
+    response.on('data', (chunk: Buffer | string) => {
+      if (settled) return
+      compressed += Buffer.byteLength(chunk)
+      if (compressed > maxBytes) fail(new Error('Response too large'))
+    })
+    response.on('error', fail)
+    response.on('aborted', () => fail(new Error('Fetch aborted')))
+    response.on('close', () => {
+      if (!settled && !response.readableEnded) fail(new Error('Fetch aborted'))
+    })
+    decoder.on('data', (chunk: Buffer) => {
+      if (settled) return
+      decompressed += chunk.length
+      if (decompressed > maxBytes) {
+        fail(new Error('Response too large'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    decoder.on('error', fail)
+    decoder.on('close', () => {
+      if (!settled) fail(new Error('Response truncated'))
+    })
+    decoder.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks, decompressed))
+    })
+    response.pipe(decoder)
+  })
 }
 
 /** DNS validation and the connection share the same address; never resolve again. */
@@ -97,27 +335,51 @@ async function fetchPublic(input: string, signal: AbortSignal, options: FetchOpt
     const destination = await new Promise<Awaited<ReturnType<typeof publicDestination>>>((resolve, reject) => {
       const abort = () => reject(signal.reason)
       signal.addEventListener('abort', abort, { once: true })
-      publicDestination(next).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+      publicDestination(next, cachedDnsLookup).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
     })
     signal.throwIfAborted()
     const { url, address } = destination
     if (options.httpsOnly && url.protocol !== 'https:') throw new Error('HTTPS required')
+    const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    const isHttps = url.protocol === 'https:'
     const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-      const transport = url.protocol === 'https:' ? https : http
-      const request = transport.request(url, {
-        signal, agent: false,
-        headers: { 'user-agent': options.userAgent ?? 'fx0/1.0', 'accept-encoding': 'identity', ...(options.accept ? { accept: options.accept } : {}) },
-        // Keep the URL hostname for Host and TLS certificate verification.
-        lookup: (_hostname, options, callback) => {
-          if (options.all) callback(null, [address])
-          else callback(null, address.address, address.family)
-        },
-      }, resolve)
+      const headers = {
+        'user-agent': options.userAgent ?? 'fx0/1.0',
+        'accept-encoding': 'gzip, br',
+        ...(options.accept ? { accept: options.accept } : {}),
+      }
+      // Keep the URL hostname for Host and TLS certificate verification; disable
+      // autoSelectFamily so the socket strictly matches the single pinned IP pool key.
+      const lookup: http.RequestOptions['lookup'] = (_hostname, lookupOptions, callback) => {
+        if (lookupOptions.all) callback(null, [address])
+        else callback(null, address.address, address.family)
+      }
+      const request = isHttps
+        ? https.request(url, {
+          signal,
+          agent: httpsAgent,
+          family: address.family,
+          autoSelectFamily: false,
+          ...(isIP(hostname) ? {} : { servername: hostname }),
+          [PINNED_ADDRESS]: address.address,
+          headers,
+          lookup,
+        } as https.RequestOptions, resolve)
+        : http.request(url, {
+          signal,
+          agent: httpAgent,
+          family: address.family,
+          autoSelectFamily: false,
+          [PINNED_ADDRESS]: address.address,
+          headers,
+          lookup,
+        } as http.RequestOptions, resolve)
       request.on('error', reject)
       request.end()
     })
     const abortBody = () => response.destroy(new Error('Fetch aborted'))
     signal.addEventListener('abort', abortBody, { once: true })
+    let finished = false
     try {
       signal.throwIfAborted()
       const status = response.statusCode ?? 502
@@ -126,20 +388,32 @@ async function fetchPublic(input: string, signal: AbortSignal, options: FetchOpt
         next = new URL(response.headers.location, url).href
         continue
       }
-      if (Number(response.headers['content-length']) > options.maxBytes) throw new Error('Response too large')
-      const encoding = response.headers['content-encoding']
-      if (encoding && encoding !== 'identity') throw new Error('Unsupported content encoding')
-      const chunks: Buffer[] = []
-      let bytes = 0
-      for await (const chunk of response) {
-        bytes += chunk.length
-        if (bytes > options.maxBytes) throw new Error('Response too large')
-        chunks.push(Buffer.from(chunk))
+      if (options.statusError && (status < 200 || status > 299)) throw new Error(options.statusError)
+      const contentType = response.headers['content-type']
+      if (options.allowedContentType && contentType && !options.allowedContentType.test(contentType.trim())) {
+        if (options.emptyBodyOnDisallowedType) return { status, url: url.href, body: Buffer.alloc(0), contentType }
+        throw new Error(options.contentTypeError ?? 'Unsupported content type')
       }
-      return { status, url: url.href, body: Buffer.concat(chunks, bytes), contentType: response.headers['content-type'] }
+      const rawLength = response.headers['content-length']
+      if (rawLength !== undefined) {
+        const contentLength = Number(rawLength)
+        if (Number.isFinite(contentLength) && contentLength > options.maxBytes) throw new Error('Response too large')
+      }
+      if (status === 204 || status === 304) {
+        return { status, url: url.href, body: Buffer.alloc(0), contentType }
+      }
+      const rawEncoding = response.headers['content-encoding']?.trim().toLowerCase()
+      const encoding = !rawEncoding || rawEncoding === 'identity' ? 'identity'
+        : rawEncoding === 'gzip' || rawEncoding === 'x-gzip' ? 'gzip'
+          : rawEncoding === 'br' ? 'br'
+            : null
+      if (!encoding) throw new Error('Unsupported content encoding')
+      const body = await readResponseBody(response, options.maxBytes, encoding)
+      finished = response.readableEnded
+      return { status, url: url.href, body, contentType }
     } finally {
       signal.removeEventListener('abort', abortBody)
-      response.destroy()
+      if (!finished) response.destroy()
     }
   }
   throw new Error('Too many redirects')

@@ -400,12 +400,26 @@ interface HtmlTag {
   name: string
   // The whole opening tag.
   range: SourceRange
-  attributes: Map<string, string>
-  valueRanges: Map<string, SourceRange>
+  attributes: ReadonlyMap<string, string>
+  valueRanges: ReadonlyMap<string, SourceRange>
   duplicateAttribute: string | null
   // The raw text of a <style> element.
   content?: SourceRange
 }
+
+interface ParsedTags {
+  tags: readonly HtmlTag[]
+  lower?: string
+}
+
+const EMPTY_ATTRIBUTES: ReadonlyMap<string, string> = new Map()
+const EMPTY_VALUE_RANGES: ReadonlyMap<string, SourceRange> = new Map()
+const ATTRIBUTE_PATTERN = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/dg
+const CLOSE_SCRIPT = /<\/script/gi
+const CLOSE_STYLE = /<\/style/gi
+const PARSED_TAGS_CACHE_MAX = 2
+const PARSED_TAGS_CACHE_MAX_TAGS = 4096
+const parsedTagsCache = new Map<string, ParsedTags>()
 
 const PROHIBITED_TAGS = new Map([
   ['base', '<base> elements'],
@@ -434,8 +448,8 @@ function parseAttributes(source: string, offset: number): Pick<HtmlTag, 'attribu
   const attributes = new Map<string, string>()
   const valueRanges = new Map<string, SourceRange>()
   let duplicateAttribute: string | null = null
-  const pattern = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/dg
-  for (const match of source.matchAll(pattern)) {
+  ATTRIBUTE_PATTERN.lastIndex = 0
+  for (let match; (match = ATTRIBUTE_PATTERN.exec(source));) {
     const name = match[1].toLowerCase()
     if (name === '/') continue
     if (attributes.has(name)) {
@@ -451,9 +465,16 @@ function parseAttributes(source: string, offset: number): Pick<HtmlTag, 'attribu
   return { attributes, valueRanges, duplicateAttribute }
 }
 
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 58 || code === 45
+}
+
 function parseOpeningTags(source: string): HtmlTag[] {
   const tags: HtmlTag[] = []
-  const normalized = source.toLowerCase()
   let cursor = 0
   while (cursor < source.length) {
     const start = source.indexOf('<', cursor)
@@ -468,26 +489,56 @@ function parseOpeningTags(source: string): HtmlTag[] {
       cursor = start + 2
       continue
     }
-    const nameMatch = source.slice(start + 1).match(/^([a-z][a-z0-9:-]*)/i)
-    if (!nameMatch) {
+    if (!isAsciiLetter(source.charCodeAt(start + 1))) {
       cursor = start + 1
       continue
     }
-    const end = findTagEnd(source, start + 1 + nameMatch[0].length)
+    let nameEnd = start + 2
+    while (nameEnd < source.length && isTagNameChar(source.charCodeAt(nameEnd))) nameEnd++
+    const end = findTagEnd(source, nameEnd)
     if (end < 0) break
-    const name = nameMatch[1].toLowerCase()
-    const attributeStart = start + 1 + nameMatch[0].length
-    const tag: HtmlTag = { name, range: { start, end: end + 1 }, ...parseAttributes(source.slice(attributeStart, end), attributeStart) }
+    const name = source.slice(start + 1, nameEnd).toLowerCase()
+    let attributeStart = nameEnd
+    while (attributeStart < end && source.charCodeAt(attributeStart) <= 32) attributeStart++
+    const parsed = attributeStart === end || (attributeStart + 1 === end && source.charCodeAt(attributeStart) === 47)
+      ? { attributes: EMPTY_ATTRIBUTES, valueRanges: EMPTY_VALUE_RANGES, duplicateAttribute: null }
+      : parseAttributes(source.slice(attributeStart, end), attributeStart)
+    const tag: HtmlTag = { name, range: { start, end: end + 1 }, ...parsed }
     tags.push(tag)
     if (name === 'script' || name === 'style') {
-      const closing = normalized.indexOf(`</${name}`, end + 1)
-      cursor = closing < 0 ? source.length : closing
+      const closePattern = name === 'script' ? CLOSE_SCRIPT : CLOSE_STYLE
+      closePattern.lastIndex = end + 1
+      const closing = closePattern.exec(source)
+      cursor = closing ? closing.index : source.length
       if (name === 'style') tag.content = { start: end + 1, end: cursor }
     } else {
       cursor = end + 1
     }
   }
   return tags
+}
+
+// Memoize the last couple of parsed documents so back-to-back calls across validation,
+// font lookup, image marking and inlining share one parse and at most one lowercased copy.
+function getParsedTags(source: string, normalized?: string): ParsedTags {
+  if (source.length <= MAX_DESIGN_ARTIFACT_BYTES) {
+    const cached = parsedTagsCache.get(source)
+    if (cached) {
+      if (normalized !== undefined && cached.lower === undefined) cached.lower = normalized
+      parsedTagsCache.delete(source)
+      parsedTagsCache.set(source, cached)
+      return cached
+    }
+  }
+  const entry: ParsedTags = { tags: parseOpeningTags(source), ...(normalized !== undefined ? { lower: normalized } : {}) }
+  if (source.length <= MAX_DESIGN_ARTIFACT_BYTES && entry.tags.length <= PARSED_TAGS_CACHE_MAX_TAGS) {
+    if (parsedTagsCache.size >= PARSED_TAGS_CACHE_MAX) {
+      const oldest = parsedTagsCache.keys().next().value
+      if (oldest !== undefined) parsedTagsCache.delete(oldest)
+    }
+    parsedTagsCache.set(source, entry)
+  }
+  return entry
 }
 
 function decodeCodePoint(digits: string, radix: number): string {
@@ -633,6 +684,60 @@ function validateTag(tag: HtmlTag, remote: boolean): string | null {
   return null
 }
 
+function visitTagImages(
+  html: string,
+  entry: ParsedTags,
+  tag: HtmlTag,
+  onImage: (url: string, range: SourceRange, css: boolean) => void,
+): void {
+  const getLower = () => (entry.lower ??= html.toLowerCase())
+  for (const [name, range] of tag.valueRanges) {
+    const raw = tag.attributes.get(name)!
+    let url: string | null = null
+    if (name === 'src' && tag.name === 'img') url = remoteImageValue(raw)
+    else if (name === 'poster' && tag.name === 'video') url = remoteImageValue(raw)
+    else if ((name === 'href' || name === 'xlink:href') && tag.name === 'image') url = remoteImageValue(raw)
+    else if (name === 'srcset' && (tag.name === 'img' || tag.name === 'source')) url = largestCandidate(decodeAttribute(raw))
+    if (url) {
+      onImage(url, range, false)
+    } else if (name === 'style') {
+      const quoted = html[range.start] === '"' || html[range.start] === "'"
+      const inner = quoted ? { start: range.start + 1, end: range.end - 1 } : range
+      for (const edit of cssUrlEdits(html, getLower(), inner, true)) onImage(edit.url, edit, true)
+    }
+  }
+  if (tag.content) {
+    for (const edit of cssUrlEdits(html, getLower(), tag.content, false)) onImage(edit.url, edit, true)
+  }
+}
+
+function visitTagFontImports(html: string, content: SourceRange, onImport: (url: string, start: number, end: number) => void): void {
+  const at = html.indexOf('@', content.start)
+  if (at < 0 || at >= content.end) return
+  const css = html.slice(content.start, content.end)
+  for (const match of css.matchAll(GOOGLE_FONTS_IMPORT)) {
+    const url = googleFontsStylesheetUrl(match[2] ?? match[4])
+    if (!url) continue
+    const start = content.start + match.index
+    onImport(url, start, start + match[0].length)
+  }
+}
+
+// Walks remote image and Google Fonts references in a single pass without building a
+// rewritten copy, used by streaming prefetch.
+export function scanDesignMedia(html: string, onImage?: (url: string) => void, onFont?: (url: string) => void): void {
+  if (!onImage && !onFont) return
+  const entry = getParsedTags(html)
+  for (const tag of entry.tags) {
+    if (onImage) visitTagImages(html, entry, tag, (url) => onImage(url))
+    if (onFont) {
+      const link = googleFontsLink(tag)
+      if (link && tag.valueRanges.has('href')) onFont(link)
+      if (tag.content) visitTagFontImports(html, tag.content, (url) => onFont(url))
+    }
+  }
+}
+
 // Prepared copies only: every remote image the markup or its CSS names, in the
 // places validation accepts it, becomes `embed(url)`, a data: image URL. The stored
 // design is untouched; text, scripts and anything else that merely contains a URL are
@@ -641,27 +746,12 @@ export function rewriteRemoteImages(html: string, embed: (url: string) => string
   const edits: (SourceRange & { text: string })[] = []
   // embed() returning null leaves that reference as written (the export keeps remote URLs).
   const image = (url: string) => { const value = embed(url); return value == null ? null : embeddedImage(value) }
-  const lower = html.toLowerCase()
-  for (const tag of parseOpeningTags(html)) {
-    for (const [name, range] of tag.valueRanges) {
-      const raw = tag.attributes.get(name)!
-      let url: string | null = null
-      if (name === 'src' && tag.name === 'img') url = remoteImageValue(raw)
-      else if (name === 'poster' && tag.name === 'video') url = remoteImageValue(raw)
-      else if ((name === 'href' || name === 'xlink:href') && tag.name === 'image') url = remoteImageValue(raw)
-      else if (name === 'srcset' && (tag.name === 'img' || tag.name === 'source')) url = largestCandidate(decodeAttribute(raw))
-      const replacement = url ? image(url) : null
-      if (replacement) {
-        edits.push({ ...range, text: `"${replacement}"` })
-      } else if (name === 'style') {
-        const quoted = html[range.start] === '"' || html[range.start] === "'"
-        const inner = quoted ? { start: range.start + 1, end: range.end - 1 } : range
-        for (const edit of cssUrlEdits(html, lower, inner, true)) { const value = image(edit.url); if (value) edits.push({ ...edit, text: `url(${value})` }) }
-      }
-    }
-    if (tag.content) {
-      for (const edit of cssUrlEdits(html, lower, tag.content, false)) { const value = image(edit.url); if (value) edits.push({ ...edit, text: `url(${value})` }) }
-    }
+  const entry = getParsedTags(html)
+  for (const tag of entry.tags) {
+    visitTagImages(html, entry, tag, (url, range, css) => {
+      const value = image(url)
+      if (value) edits.push({ start: range.start, end: range.end, text: css ? `url(${value})` : `"${value}"` })
+    })
   }
   return applyEdits(html, edits)
 }
@@ -669,6 +759,7 @@ export function rewriteRemoteImages(html: string, embed: (url: string) => string
 // One pass, so the cost grows with the output, not with the number of edits. An
 // insertion (an empty range) goes before a replacement that starts at the same place.
 function applyEdits(html: string, edits: (SourceRange & { text: string })[]): string {
+  if (!edits.length) return html
   const parts: string[] = []
   let cursor = 0
   for (const edit of edits.sort((a, b) => a.start - b.start || a.end - b.end)) {
@@ -692,7 +783,7 @@ function googleFontReferences(html: string) {
   let insertAt = -1
   let inHead = false
   const add = (url: string) => { if (!urls.includes(url) && urls.length < MAX_FONT_STYLESHEETS) urls.push(url) }
-  for (const tag of parseOpeningTags(html)) {
+  for (const tag of getParsedTags(html).tags) {
     if (tag.name === 'head' && insertAt < 0) {
       insertAt = tag.range.end
       inHead = true
@@ -709,14 +800,10 @@ function googleFontReferences(html: string) {
       edits.push({ ...href, text: '""' })
     }
     if (tag.content) {
-      const css = html.slice(tag.content.start, tag.content.end)
-      for (const match of css.matchAll(GOOGLE_FONTS_IMPORT)) {
-        const url = googleFontsStylesheetUrl(match[2] ?? match[4])
-        if (!url) continue
+      visitTagFontImports(html, tag.content, (url, start, end) => {
         add(url)
-        const start = tag.content.start + match.index
-        edits.push({ start, end: start + match[0].length, text: '' })
-      }
+        edits.push({ start, end, text: '' })
+      })
     }
   }
   return { urls, edits, insertAt }
@@ -766,6 +853,8 @@ const STYLE_QUOTES = ['"', "'"]
 // comments and strings. An argument with a CSS escape is left alone (and stays blocked).
 // `lower` is the whole source lowercased once by the caller; every scan stays inside `range`.
 function cssUrlEdits(source: string, lower: string, range: SourceRange, inAttribute: boolean): (SourceRange & { url: string })[] {
+  const firstUrl = lower.indexOf('url(', range.start)
+  if (firstUrl < 0 || firstUrl >= range.end) return []
   const quotes = inAttribute ? ATTRIBUTE_QUOTES : STYLE_QUOTES
   const quoteAt = (index: number) => quotes.find((quote) => lower.startsWith(quote, index))
   // The next ")" at or after a position, remembered: positions only grow, so the
@@ -916,7 +1005,7 @@ export function validateDesignArtifactHtml(html: string, { remoteImages = remote
     return { ok: false, error: 'design artifact must be one complete html document with head and body' }
   }
 
-  for (const tag of parseOpeningTags(source)) {
+  for (const tag of getParsedTags(source, normalized).tags) {
     const error = validateTag(tag, remoteImages)
     if (error) return { ok: false, error }
   }
