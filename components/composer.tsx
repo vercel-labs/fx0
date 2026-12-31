@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, use, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react'
+import { Suspense, use, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
 import { type GuestDraft } from './guest-draft'
 import { AuthRouteError, fetchUi } from './auth-ui'
 import { IconFileText } from './geist-icons'
@@ -462,7 +462,6 @@ export default function Composer({
   // Focusing during keydown is what routes the character into the textarea.
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (document.querySelector('[role="dialog"][data-state="open"]')) return
       if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return
       if (event.key.length !== 1) return
       const target = event.target as HTMLElement | null
@@ -471,6 +470,7 @@ export default function Composer({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
       const element = textareaRef.current
       if (!element || element === document.activeElement) return
+      if (document.querySelector('[role="dialog"][data-state="open"]')) return
       element.focus()
     }
     document.addEventListener('keydown', onKeyDown)
@@ -653,26 +653,52 @@ export default function Composer({
     }
   }
 
-  useLayoutEffect(() => {
+  const textareaHeightRef = useRef(0)
+  const fitTextarea = useCallback(() => {
     const element = textareaRef.current
     if (!element) return
-    const fit = () => {
-      element.style.height = '0px'
-      const contentHeight = element.scrollHeight
-      element.style.height = `${Math.min(Math.max(contentHeight, PROMPT_MIN_HEIGHT), PROMPT_MAX_HEIGHT)}px`
-      element.style.overflowY = contentHeight > PROMPT_MAX_HEIGHT ? 'auto' : 'hidden'
+    if (!element.value) {
+      if (textareaHeightRef.current !== PROMPT_MIN_HEIGHT) {
+        element.style.height = `${PROMPT_MIN_HEIGHT}px`
+        element.style.overflowY = 'hidden'
+        textareaHeightRef.current = PROMPT_MIN_HEIGHT
+      }
+      return
     }
-    fit()
+    const wasExpanded = textareaHeightRef.current > PROMPT_MIN_HEIGHT
+    if (wasExpanded) {
+      element.style.height = '0px'
+    } else if (textareaHeightRef.current === 0) {
+      element.style.height = `${PROMPT_MIN_HEIGHT}px`
+    }
+    const contentHeight = element.scrollHeight
+    const nextHeight = Math.min(Math.max(contentHeight, PROMPT_MIN_HEIGHT), PROMPT_MAX_HEIGHT)
+    const nextOverflow = contentHeight > PROMPT_MAX_HEIGHT ? 'auto' : 'hidden'
+    if (wasExpanded || nextHeight !== textareaHeightRef.current) {
+      element.style.height = `${nextHeight}px`
+    }
+    if (element.style.overflowY !== nextOverflow) element.style.overflowY = nextOverflow
+    textareaHeightRef.current = nextHeight
+  }, [])
+
+  useLayoutEffect(() => {
+    fitTextarea()
+  }, [value, fitTextarea])
+
+  useEffect(() => {
+    const element = textareaRef.current
+    if (!element || typeof ResizeObserver === 'undefined') return
     // A pane opening from zero width rewraps the text without changing it.
-    let width = element.clientWidth
-    const observer = new ResizeObserver(() => {
-      if (element.clientWidth === width) return
-      width = element.clientWidth
-      fit()
+    let width: number | null = null
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect.width
+      if (nextWidth == null) return
+      if (width !== null && nextWidth !== width) fitTextarea()
+      width = nextWidth
     })
     observer.observe(element)
     return () => observer.disconnect()
-  }, [value])
+  }, [fitTextarea])
 
   // A "-fast" id is its base model with the fast channel on, so it shows as that
   // model with the bolt lit, as the picker lists it. The default model is one.
@@ -726,30 +752,43 @@ export default function Composer({
   }
 
   const normalizedModelQuery = modelQuery.trim().toLowerCase()
-  const queryTokens = normalizedModelQuery.split(/\s+/).map(squash).filter(Boolean)
   // "-fast" ids are the same model with the fast channel on, which the bolt
   // already expresses, so they are not separate rows — unless one is selected.
-  const listedModels = (trial ? [] : models).filter(
-    (candidate) =>
-      candidate === resolvedModel ||
-      !candidate.endsWith('-fast') ||
-      !models.includes(candidate.slice(0, -'-fast'.length)),
+  const listedModels = useMemo(() => {
+    if (trial) return []
+    const all = new Set(models)
+    return models.filter(
+      (candidate) =>
+        candidate === resolvedModel ||
+        !candidate.endsWith('-fast') ||
+        !all.has(candidate.slice(0, -'-fast'.length)),
+    )
+  }, [trial, models, resolvedModel])
+  const indexedModels = useMemo(
+    () =>
+      listedModels.map((candidate) => ({
+        candidate,
+        haystack: squash(candidate),
+        name: squash(candidate.split('/').at(-1) ?? candidate),
+      })),
+    [listedModels],
   )
-  const matchingModels = listedModels
-    .map((candidate) => ({
-      candidate,
-      haystack: squash(candidate),
-      name: squash(candidate.split('/').at(-1) ?? candidate),
-    }))
-    .filter(({ haystack }) => queryTokens.every((token) => haystack.includes(token)))
-    .sort((a, b) => matchRank(a.name, queryTokens[0]) - matchRank(b.name, queryTokens[0]))
-    .map(({ candidate }) => candidate)
   // Before a search, the picker opens on the selected model, then the featured
   // ones, then the rest.
-  const filteredModels = (queryTokens.length
-    ? matchingModels
-    : [...new Set([resolvedModel, ...featuredModels, ...matchingModels])].filter((candidate) => matchingModels.includes(candidate))
-  ).slice(0, 24)
+  const filteredModels = useMemo(() => {
+    const queryTokens = normalizedModelQuery.split(/\s+/).map(squash).filter(Boolean)
+    if (queryTokens.length) {
+      return indexedModels
+        .filter(({ haystack }) => queryTokens.every((token) => haystack.includes(token)))
+        .sort((a, b) => matchRank(a.name, queryTokens[0]) - matchRank(b.name, queryTokens[0]))
+        .slice(0, 24)
+        .map(({ candidate }) => candidate)
+    }
+    const listedSet = new Set(listedModels)
+    return [...new Set([resolvedModel, ...featuredModels, ...listedModels])]
+      .filter((candidate) => listedSet.has(candidate))
+      .slice(0, 24)
+  }, [indexedModels, listedModels, normalizedModelQuery, resolvedModel, featuredModels])
 
   return (
     <div

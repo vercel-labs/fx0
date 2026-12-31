@@ -175,18 +175,22 @@ export async function finishTurns(host: SessionState): Promise<void> {
   let work: TurnWork[]
   try {
     work = await readTurnWork(host.id)
-    if (work.length) await readSettings(host)
+    if (work.some((item) => item.type && !item.turn?.settings)) await readSettings(host)
   } catch (error) {
     log(host.id, 'history:read:error', { error: errorText(error) })
     return
   }
   for (const item of work) {
     try {
-      if (item.design) await recordGeneration(host.id, item.design.revision, item.turnId, item.design.html)
+      const writes: Promise<unknown>[] = []
+      if (item.design) writes.push(recordGeneration(host.id, item.design.revision, item.turnId, item.design.html))
       if (item.type) {
-        const events = item.turn ? await readEvents(host.id, Math.max(0, item.turn.startSeq - 1)) : []
-        await recordTurn(turnHistoryRow(host, item, events))
+        writes.push((async () => {
+          const events = item.turn ? await readEvents(host.id, Math.max(0, item.turn.startSeq - 1)) : []
+          await recordTurn(turnHistoryRow(host, item, events))
+        })())
       }
+      await Promise.all(writes)
       await finishTurnWork(host.id, item.turnId)
     } catch (error) {
       log(host.id, 'history:turn:error', { id: item.turnId, error: errorText(error) })

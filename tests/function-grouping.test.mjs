@@ -31,6 +31,7 @@ const PROMPT_POOL_ROUTES = [
   'cancel',
   'capture',
   'capture-runtime',
+  'capture-shell',
   'credits',
   'debug',
   'events',

@@ -28,14 +28,19 @@ export async function loadRemoteImage(url: string): Promise<string> {
  * The nonce is fresh per response, so the design's own text cannot name a marker.
  */
 export function markRemoteImages(html: string, nonce: string, { remote = true } = {}): { html: string; images: { marker: string; url: string }[] } {
-  const urls: string[] = []
-  rewriteRemoteImages(html, (url: string) => {
+  const images: { marker: string; url: string }[] = []
+  const markers = new Map<string, string>()
+  const rewritten = rewriteRemoteImages(html, (url: string) => {
+    const existing = markers.get(url)
+    if (existing) return existing
     // With remote images off, only attached images (fx0-asset:) are shown.
-    if (!urls.includes(url) && (remote || assetReference(url))) urls.push(url)
+    if (images.length < MAX_REMOTE_IMAGES && (remote || assetReference(url))) {
+      const marker = `fx0-image-${nonce}-${images.length}`
+      images.push({ marker, url })
+      markers.set(url, marker)
+      return marker
+    }
     return BLANK_IMAGE
   })
-  const images = urls.slice(0, MAX_REMOTE_IMAGES).map((url, index) => ({ marker: `fx0-image-${nonce}-${index}`, url }))
-  if (!images.length) return { html, images }
-  const markers = new Map(images.map(({ marker, url }) => [url, marker]))
-  return { html: rewriteRemoteImages(html, (url: string) => markers.get(url) ?? BLANK_IMAGE), images }
+  return images.length ? { html: rewritten, images } : { html, images }
 }

@@ -85,7 +85,11 @@ function parseFace(subset: string | undefined, body: string): Face | null {
  * the Latin faces are kept when Google labels one, and a variable font Google lists once
  * per weight becomes one face with a weight range, so each file is embedded once.
  */
-export async function compileGoogleFontCss(css: string, loadFont: (url: string) => Promise<Buffer>): Promise<string> {
+export async function compileGoogleFontCss(
+  css: string,
+  loadFont: (url: string) => Promise<Buffer>,
+  options?: { signal?: AbortSignal; failFast?: boolean },
+): Promise<string> {
   const parsed = extractFontFaces(css).map(({ subset, body }) => parseFace(subset, body)).filter((face) => face != null)
   const latin = parsed.some((face) => face.subset === 'latin')
   const faces = new Map<string, Face>()
@@ -99,8 +103,14 @@ export async function compileGoogleFontCss(css: string, loadFont: (url: string) 
   const embedded = new Map<string, string>()
   let bytes = 0
   for (let index = 0; index < urls.length && bytes < MAX_EMBEDDED_FONT_BYTES; index += FONT_CONCURRENCY) {
-    const batch = await Promise.all(urls.slice(index, index + FONT_CONCURRENCY).map(async (url) =>
-      [url, await loadFont(url).catch(() => null)] as const))
+    if (options?.signal?.aborted) {
+      if (options.failFast) throw new Error('Google Fonts download incomplete')
+      break
+    }
+    const slice = urls.slice(index, index + FONT_CONCURRENCY)
+    const batch = options?.failFast
+      ? await Promise.all(slice.map(async (url) => [url, await loadFont(url)] as const))
+      : await Promise.all(slice.map(async (url) => [url, await loadFont(url).catch(() => null)] as const))
     for (const [url, file] of batch) {
       if (file != null && bytes + file.length <= MAX_EMBEDDED_FONT_BYTES) {
         bytes += file.length
@@ -126,18 +136,33 @@ export async function compileGoogleFontCss(css: string, loadFont: (url: string) 
 
 /** One stylesheet's embedded faces. Throws when Google cannot be reached. */
 export async function loadGoogleFontCss(url: string): Promise<string> {
-  // One deadline covers CSS and font downloads, keeping cold loads inside the preview budget.
-  const signal = AbortSignal.timeout(5_000)
-  const css = await fetchGoogleFontsStylesheet(url, signal)
-  let failed = false
-  const embedded = await compileGoogleFontCss(css, async (file) => {
-    try { return await fetchGoogleFontFile(file, signal) }
-    catch (error) { failed = true; throw error }
-  })
-  // A transient failure must not become a cached missing style for the next day.
-  if (failed) throw new Error('Google Fonts download incomplete')
-  if (!embedded) throw new Error('No usable Latin WOFF2 font faces')
-  return embedded
+  // One deadline and signal covers CSS and font downloads, keeping cold loads inside the preview budget.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), 5_000)
+  timer.unref?.()
+  try {
+    const css = await fetchGoogleFontsStylesheet(url, controller.signal)
+    let failed = false
+    let embedded: string
+    try {
+      embedded = await compileGoogleFontCss(css, async (file) => {
+        try { return await fetchGoogleFontFile(file, controller.signal) }
+        catch (error) {
+          failed = true
+          if (!controller.signal.aborted) controller.abort(error)
+          throw error
+        }
+      }, { signal: controller.signal, failFast: true })
+    } catch {
+      throw new Error('Google Fonts download incomplete')
+    }
+    // A transient failure must not become a cached missing style for the next day.
+    if (failed || controller.signal.aborted) throw new Error('Google Fonts download incomplete')
+    if (!embedded) throw new Error('No usable Latin WOFF2 font faces')
+    return embedded
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
