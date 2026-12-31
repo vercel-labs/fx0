@@ -218,10 +218,12 @@ async function hydrateSession(host: SessionState): Promise<StoredSession | null>
 
 // Warm-up while the user types: the chat's state and the process's agent.
 export async function warmChat(host: SessionState): Promise<void> {
-  await hydrateSession(host)
-  // newSessionId() loads libfx's durable backend (about 330 ms of module loading on a
-  // new instance) and returns an id without writing anything; the id is discarded.
-  await agent().newSessionId()
+  await Promise.all([
+    hydrateSession(host),
+    // newSessionId() loads libfx's durable backend (about 330 ms of module loading on a
+    // new instance) and returns an id without writing anything; the id is discarded.
+    agent().newSessionId(),
+  ])
 }
 
 // Prompts this instance has submitted; the first one also pays for loading
@@ -316,11 +318,12 @@ export async function submitPrompt(
     }
     log(host.id, 'prompt:stages', { id, path: prompted ? 'prompt' : 'steer', ...stages.done() })
   } catch (error) {
-    log(host.id, 'prompt:rejected', { id, error: errorText(error) })
+    const reason = errorText(error).replace(/, command was:[\s\S]*$/, '')
+    log(host.id, 'prompt:rejected', { id, error: reason })
     // A turn already admitted must not go on naming images that were never stored.
     if (accepted) await accepted.cancel().catch(() => {})
     else rejected = true
-    const text = accepted ? 'The attached images could not be stored. Send the message again.' : `prompt rejected: ${errorText(error)}`
+    const text = accepted ? 'The attached images could not be stored. Send the message again.' : `prompt rejected: ${reason}`
     await emit(host, { type: 'error', id, turnId: id, text })
   }
   return { id, seq: submitted.event.seq ?? 0, trialChat: submitted.trialChat, ...(rejected ? { rejected: true } : {}) }
@@ -368,26 +371,54 @@ export async function cancelCurrent(host: SessionState): Promise<boolean> {
   return true
 }
 
-const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
-  const timer = setTimeout(resolve, ms)
-  signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
-})
+const questionWaiters = (globalThis as unknown as { __fx0QuestionWaiters?: Map<string, Set<() => void>> }).__fx0QuestionWaiters ??= new Map()
 
 // ask_user_question: the tool call waits for any open tab to answer, at most ten
 // minutes. The answer travels through Redis, so it reaches the invocation
-// running the turn wherever it runs.
+// running the turn wherever it runs; same-instance answers wake immediately.
 async function askUser(host: SessionState, turnId: number, questions: AskQuestion[], signal: AbortSignal): Promise<Record<string, string>> {
   const qid = await nextQuestionId(host.id)
   await setActiveQuestion(host.id, { turnId, qid })
   await emit(host, { type: 'question', qid, questions, turnId })
-  const deadline = Date.now() + QUESTION_WAIT_MS
-  while (!signal.aborted && Date.now() < deadline) {
-    const answers = await takeAnswer(host.id, qid)
-    if (answers) {
-      await emit(host, { type: 'question_resolved', qid, answers, turnId })
-      return answers
+  const channel = `${host.id}:${qid}`
+  let wake: (() => void) | null = null
+  let notified = false
+  const onWake = () => {
+    notified = true
+    wake?.()
+  }
+  const onAbort = () => { wake?.() }
+  let waiters: Set<() => void> | undefined
+  try {
+    waiters = questionWaiters.get(channel)
+    if (!waiters) questionWaiters.set(channel, waiters = new Set())
+    waiters.add(onWake)
+    signal.addEventListener('abort', onAbort, { once: true })
+    const deadline = Date.now() + QUESTION_WAIT_MS
+    while (!signal.aborted && Date.now() < deadline) {
+      notified = false
+      const answers = await takeAnswer(host.id, qid)
+      if (answers) {
+        await emit(host, { type: 'question_resolved', qid, answers, turnId })
+        return answers
+      }
+      if (notified || signal.aborted) continue
+      const remaining = Math.min(1000, deadline - Date.now())
+      if (remaining <= 0) break
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer)
+          wake = null
+          resolve()
+        }
+        const timer = setTimeout(done, remaining)
+        wake = done
+      })
     }
-    await sleep(1000, signal)
+  } finally {
+    waiters?.delete(onWake)
+    if (waiters && !waiters.size) questionWaiters.delete(channel)
+    signal.removeEventListener('abort', onAbort)
   }
   // An answer accepted as the wait ended still counts.
   if (!await clearActiveQuestion(host.id, qid)) {
@@ -465,6 +496,9 @@ async function captureDesign(
 
 export async function answerQuestion(host: SessionState, qid: number, answers: Record<string, string>): Promise<boolean> {
   const accepted = await answerActiveQuestion(host.id, qid, answers)
+  if (accepted) {
+    for (const wake of questionWaiters.get(`${host.id}:${qid}`) ?? []) wake()
+  }
   log(host.id, accepted ? 'question:answered' : 'question:answer-rejected', { qid })
   return accepted
 }

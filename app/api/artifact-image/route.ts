@@ -6,7 +6,7 @@ import { cachedRemoteImage } from '../../../lib/remote-image-cache'
 import { withSessionRoute } from '../../../lib/route-auth'
 import { log } from '../../../lib/session'
 
-export const maxDuration = 30
+export const maxDuration = 800
 
 // One image of a design, remote or attached, for the wrapper artifact-frame serves (see lib/artifact-image.ts).
 // The design itself never reaches this route: its CSP allows no connections and its
@@ -51,4 +51,4 @@ export const GET = withSessionRoute(async (request, { id: sessionId }) => {
       'x-content-type-options': 'nosniff',
     },
   })
-})
+}, { skipRefresh: true })

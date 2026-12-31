@@ -34,7 +34,7 @@ const mocks = {
         s.trialUsed = (s.trialUsed ?? 0) + 1;
         return { bucket, clientId, token: 'reserved', remaining: 5 - s.trialUsed };
       },
-      async commit() { globalThis.securityTest.trace.push('trial-commit') },
+      async commit() { globalThis.securityTest.trace.push('trial-commit'); if (globalThis.securityTest.commitWait) await globalThis.securityTest.commitWait },
       async release() { globalThis.securityTest.trialUsed--; },
     });
   `,
@@ -67,7 +67,15 @@ const mocks = {
     export const effectiveModel = host => host.preferredModel ?? 'anthropic/claude-opus-5.5-fast';
     export const effectiveEffort = host => host.preferredEffort ?? 'low';
     export function log() {}
-    export function getSession(id) { const s = globalThis.securityTest; s.trace.push('host'); return { id }; }
+    export function getSession(id) {
+      const s = globalThis.securityTest; s.trace.push('host');
+      if (s.registryBacked) {
+        s.registry ??= new Map();
+        if (!s.registry.has(id)) s.registry.set(id, { id, gatewaySession: null });
+        return s.registry.get(id);
+      }
+      return { id };
+    }
     export function registry() { return globalThis.securityTest.registry ?? new Map(); }
     export function generationOptionsFor() { return { model: 'test/default', effort: '', fast: false }; }
   `,
@@ -201,7 +209,7 @@ registerHooks({
       export async function list() { return { blobs: [], hasMore: false }; }
     ` }
     if (url === 'security-test:neon') return { format: 'module', shortCircuit: true, source: `
-      export function neon() { return { query: async (text, values) => globalThis.securityTest.query(text, values) }; }
+      export function neon() { return { query: async (text, values, options) => { (globalThis.securityTest.queryOptions ??= []).push(options); return globalThis.securityTest.query(text, values); } }; }
     ` }
     if (url === 'security-test:connection') return { format: 'module', shortCircuit: true, source: 'export async function connection() {} export function after(work) { globalThis.securityTest.afterTasks.push(work); }' }
     if (url === 'security-test:next-server') return { format: 'module', shortCircuit: true, source: 'export function after(work) { globalThis.securityTest.trace.push(\'after\'); globalThis.securityTest.afterTasks.push(work); }' }
@@ -645,7 +653,7 @@ test('the artifact preview permits iframe origins but preserves opaque credentia
   // The design only asks to open a link; the wrapper passes the ask to the app on this
   // origin, which shows the address and opens it on the user's own click.
   assert.doesNotMatch(html, /window\.open/)
-  assert.match(html, /if\(event\.source!==frame\.contentWindow\|\|data\?\.token!==token\)return;/)
+  assert.match(html, /if\(!frame\.contentWindow\|\|!token\|\|event\.source!==frame\.contentWindow\|\|data\?\.token!==token\)return;/)
   assert.match(html, /parent\.postMessage\(\{type:'fx0-artifact-open',url:data\.url\},location\.origin\)/)
   assert.match(html, /navigator\.userActivation\?\.isActive!==false/)
   assert.doesNotMatch(html, /allow-popups/)
@@ -1347,4 +1355,154 @@ test('a page GET never reserves a chat, whatever the ID', async () => {
     assert.ok(!s.trace.includes('reserve') && !s.trace.includes('events'))
     assert.ok(!s.queries.some(({ text }) => text.startsWith('WITH account')))
   }
+})
+
+test('concurrent read-only ownership checks coalesce and default Neon queries carry an AbortSignal', async () => {
+  const s = reset()
+  const baseQuery = s.query
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  s.query = async (text, values) => {
+    if (text.startsWith('SELECT user_id')) await gate
+    return baseQuery(text, values)
+  }
+  const pending = Promise.all(Array.from({ length: 6 }, () => routes.model.GET(request('model', 'GET', own))))
+  await Promise.resolve()
+  release()
+  const responses = await pending
+  assert.ok(responses.every((response) => response.status === 200))
+  assert.equal(s.queries.filter(({ text }) => text.startsWith('SELECT user_id')).length, 1)
+  assert.ok(s.queryOptions[0]?.fetchOptions?.signal instanceof AbortSignal)
+})
+
+test('guest ownership checks always hit authoritative Neon without caching or coalescing', async () => {
+  const guest = { kind: 'guest', userId: `guest:${'c'.repeat(32)}`, loginId: 'c'.repeat(32), loginAt: 1000, expiresAt: Date.now() + 86_400_000 }
+  const other = { kind: 'guest', userId: `guest:${'d'.repeat(32)}`, loginId: 'd'.repeat(32), loginAt: 1000, expiresAt: Date.now() + 86_400_000 }
+  const s = reset({ session: null, guest, registryBacked: true, owners: new Map([[own, guest.userId]]) })
+  const ownerSelects = () => s.queries.filter(({ text }) => text.startsWith('SELECT user_id')).length
+  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 200)
+  assert.equal(ownerSelects(), 1)
+  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 200)
+  assert.equal(ownerSelects(), 2, 'second guest GET must not hit a local cache')
+
+  // Concurrent guest GETs must not coalesce on ownerChecks either.
+  const baseQuery = s.query
+  let arrived = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  s.query = async (text, values) => {
+    if (text.startsWith('SELECT user_id')) {
+      arrived++
+      await gate
+    }
+    return baseQuery(text, values)
+  }
+  const pending = Promise.all(Array.from({ length: 3 }, () => routes.model.GET(request('model', 'GET', own))))
+  for (let i = 0; i < 20 && arrived < 3; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+  release()
+  const responses = await pending
+  s.query = baseQuery
+  assert.ok(responses.every((response) => response.status === 200))
+  assert.equal(arrived, 3, 'concurrent guest GETs must each query Neon')
+  assert.equal(ownerSelects(), 5)
+
+  // Another guest, post-claim, and post-delete are all denied immediately.
+  s.guest = other
+  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 404)
+  s.guest = guest
+  s.owners.set(own, 'user_a')
+  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 404)
+  s.owners.set(own, guest.userId)
+  assert.equal((await routes.session.DELETE(request('session', 'DELETE', own))).status, 200)
+  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 404)
+})
+
+test('forgetSessionOwner shares globalThis state, evicts registry, and forces in-flight GET re-verification', async () => {
+  const s = reset({ registryBacked: true })
+  const baseQuery = s.query
+  const staleHost = { id: own, gatewaySession: s.session }
+  s.registry = new Map([[own, staleHost]])
+  const epochBefore = globalThis.__fx0OwnerState.epoch
+  policy.forgetSessionOwner(own)
+  assert.equal(globalThis.__fx0OwnerState.epoch, epochBefore + 1)
+  assert.equal(staleHost.gatewaySession, null)
+  assert.equal(s.registry.has(own), false)
+
+  // An in-flight signed-in GET whose check resolves after a concurrent invalidation
+  // must re-verify authoritatively and avoid repopulating registry().
+  let selectCalls = 0
+  let firstEntered
+  const entered = new Promise((resolve) => { firstEntered = resolve })
+  let releaseFirst
+  const gate = new Promise((resolve) => { releaseFirst = resolve })
+  s.query = async (text, values) => {
+    if (text.startsWith('SELECT user_id')) {
+      selectCalls++
+      if (selectCalls === 1) {
+        firstEntered()
+        await gate
+        return [{ user_id: 'user_a', billing_team_id: 'team_a' }]
+      }
+    }
+    return baseQuery(text, values)
+  }
+  const inFlight = routes.model.GET(request('model', 'GET', own))
+  await entered
+  s.owners.delete(own)
+  policy.forgetSessionOwner(own)
+  releaseFirst()
+  assert.equal((await inFlight).status, 404)
+  assert.equal(selectCalls, 2)
+  assert.equal(s.registry.has(own), false)
+
+  // DELETE brackets removeOwnedSession with forgetSessionOwner even when it throws.
+  s.owners.set(own, 'user_a')
+  const repopulated = { id: own, gatewaySession: s.session }
+  let epochDuringDelete
+  s.query = async (text, values) => {
+    if (text.startsWith('DELETE')) {
+      epochDuringDelete = globalThis.__fx0OwnerState.epoch
+      s.registry.set(own, repopulated)
+      throw new Error('synthetic removeOwnedSession failure')
+    }
+    return baseQuery(text, values)
+  }
+  const epochPreDelete = globalThis.__fx0OwnerState.epoch
+  assert.equal((await routes.session.DELETE(request('session', 'DELETE', own))).status, 503)
+  assert.equal(epochDuringDelete, epochPreDelete + 1)
+  assert.equal(globalThis.__fx0OwnerState.epoch, epochPreDelete + 2)
+  assert.equal(repopulated.gatewaySession, null)
+  assert.equal(s.registry.has(own), false)
+})
+
+test('page preference resolves after ownership without waiting for readTranscript, and never reads foreign state', async () => {
+  let release
+  const s = reset({ transcriptWait: new Promise((resolve) => { release = resolve }) })
+  s.records.set(own, { id: own, title: 'Mine', createdAt: 1, lastActivity: 2, preferredModel: 'anthropic/custom', preferredEffort: 'high', preferredFast: true })
+  const props = page.default({ searchParams: Promise.resolve({ s: own }) }).props
+  let chatReady = false
+  props.boot.then(() => { chatReady = true })
+  const pref = await props.preference
+  assert.equal(chatReady, false)
+  assert.deepEqual(pref, { sessionId: own, model: 'anthropic/custom', effort: 'high', fast: true })
+  assert.ok(s.trace.indexOf('owner') < s.trace.indexOf('state'))
+  release()
+  await props.boot
+
+  const denied = reset()
+  const foreignProps = page.default({ searchParams: Promise.resolve({ s: foreign }) }).props
+  assert.equal((await foreignProps.preference).sessionId, 'draft')
+  assert.equal(denied.trace.includes('state'), false)
+})
+
+test('POST prompt defers trialStore().commit outside the acknowledgement path', async () => {
+  let release
+  const s = reset({ session: null, trialEnabled: true, commitWait: new Promise((resolve) => { release = resolve }) })
+  const response = await routes.prompt.POST(request('prompt', 'POST', 'new', { text: 'Hi', clientId: 'defer-1' }))
+  assert.equal(response.status, 200)
+  assert.equal(s.trialUsed, 1)
+  await response.text()
+  assert.ok(s.afterTasks.length >= 2)
+  release()
+  await Promise.all(s.afterTasks.map((task) => task()))
 })

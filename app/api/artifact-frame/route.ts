@@ -11,7 +11,7 @@ import { readGeneration } from '../../../lib/history'
 import { withSessionRoute } from '../../../lib/route-auth'
 import { log } from '../../../lib/session'
 
-export const maxDuration = 30
+export const maxDuration = 800
 
 // Every preview carries only the lightweight capture stub (~5 KB); the ~106 KB capture
 // library is fetched once on demand from /api/capture-runtime when a capture is requested.
@@ -145,7 +145,7 @@ const serveFrame = withSessionRoute(async (request, { id: sessionId, user }) => 
       'x-content-type-options': 'nosniff',
     },
   })
-})
+}, { skipRefresh: true })
 
 export async function GET(request: Request): Promise<Response> {
   return reportFrameError(request, await serveFrame(request))

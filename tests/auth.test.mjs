@@ -47,6 +47,7 @@ const expectedLogTag = (kind, value, secret = process.env.SESSION_SECRET) => {
   return createHmac('sha256', key).update(kind).update('\0').update(value).digest('hex').slice(0, 24)
 }
 const protocol = await import('../lib/auth-protocol.ts')
+const { verifyVercelIdToken } = await import('../lib/auth-oidc.ts')
 const secure = await import('../lib/secure-session.ts')
 const auth = await import('../lib/auth.ts')
 const logoutCredentials = await import('../lib/turn-credential.ts')
@@ -1385,17 +1386,17 @@ test('jose verifies signature, issuer, audience, expiration and nonce before exp
     .setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).setIssuer('https://vercel.com')
     .setAudience('auth-test-client').setExpirationTime('5m').sign(key)
   const params = { clientId: 'auth-test-client', nonce: 'expected-nonce' }
-  assert.equal((await protocol.verifyVercelIdToken(await sign(), params, keys)).userId, 'stable-sub')
-  await assert.rejects(protocol.verifyVercelIdToken(await sign({ nonce: 'wrong' }), params, keys))
-  await assert.rejects(protocol.verifyVercelIdToken(await sign(), { ...params, clientId: 'wrong-client' }, keys))
+  assert.equal((await verifyVercelIdToken(await sign(), params, keys)).userId, 'stable-sub')
+  await assert.rejects(verifyVercelIdToken(await sign({ nonce: 'wrong' }), params, keys))
+  await assert.rejects(verifyVercelIdToken(await sign(), { ...params, clientId: 'wrong-client' }, keys))
   const wrongIssuer = await new SignJWT({ sub: 's', email: 'e', nonce: 'expected-nonce' }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
     .setIssuer('https://attacker.example').setAudience(params.clientId).setExpirationTime('5m').sign(pair.privateKey)
-  await assert.rejects(protocol.verifyVercelIdToken(wrongIssuer, params, keys))
+  await assert.rejects(verifyVercelIdToken(wrongIssuer, params, keys))
   const expired = await new SignJWT({ sub: 's', email: 'e', nonce: 'expected-nonce' }).setProtectedHeader({ alg: 'RS256', kid: jwk.kid })
     .setIssuer('https://vercel.com').setAudience(params.clientId).setExpirationTime(Math.floor(Date.now() / 1000) - 1).sign(pair.privateKey)
-  await assert.rejects(protocol.verifyVercelIdToken(expired, params, keys))
-  await assert.rejects(protocol.verifyVercelIdToken(await sign({}, (await generateKeyPair('RS256')).privateKey), params, keys))
-  await assert.rejects(protocol.verifyVercelIdToken(await sign({ sub: '' }), params, keys))
+  await assert.rejects(verifyVercelIdToken(expired, params, keys))
+  await assert.rejects(verifyVercelIdToken(await sign({}, (await generateKeyPair('RS256')).privateKey), params, keys))
+  await assert.rejects(verifyVercelIdToken(await sign({ sub: '' }), params, keys))
 })
 
 test('team selection probes Gateway permissions, never returns unapproved membership or owner default', async (t) => {
@@ -1498,4 +1499,70 @@ test('API auth leaves the readable signed-in hint to login, logout and account b
   const visitor = new NextRequest('https://fx0.example/api/sessions', { headers: { cookie: `${protocol.SIGNED_IN_HINT_COOKIE}=1` } })
   assert.equal(hint(await requestSession(visitor)), undefined)
   assert.equal(hint(await requestSession(await requestWithSession('/api/sessions', session({ expiresAt: Date.now() + 3600_000 })))), undefined)
+})
+
+test('skipRefresh skips proactive refresh while enforcing revocation, expiry, and pending publication', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const revoked = revocations(t)
+  const calls = mockRefreshNetwork(t, () => Response.json(tokenResponse()))
+  const run = async (data, opts) => {
+    let seen
+    const response = await withRequestSession((_req, current) => { seen = current; return new Response(null) }, opts)(
+      await requestWithSession('/api/artifact-image?session=x', data))
+    return { response, seen }
+  }
+
+  // Inside the 15-min proactive window but past the 1 s buffer: no refresh, no Set-Cookie.
+  const freshish = session({ expiresAt: Date.now() + 5 * 60_000, refreshToken: 'skip-proactive' })
+  const skipped = await run(freshish, { skipRefresh: true })
+  assert.equal(skipped.response.status, 200)
+  assert.equal(calls(), 0)
+  assert.equal(skipped.response.headers.get('set-cookie'), null)
+  assert.equal(skipped.seen.accessToken, freshish.accessToken)
+  assert.deepEqual(revoked.checks, [freshish.loginId])
+
+  const justOutside = session({ expiresAt: Date.now() + 1_001, refreshToken: 'skip-outside-buffer' })
+  assert.equal((await run(justOutside, { skipRefresh: true })).response.status, 200)
+  assert.equal(calls(), 0)
+
+  // Revoked grant is still rejected and cleared even with skipRefresh.
+  revoked.ids.add(freshish.loginId)
+  const denied = await run(freshish, { skipRefresh: true })
+  assert.equal(calls(), 0)
+  assert.deepEqual(denied.seen, {})
+  assert.ok(denied.response.headers.getSetCookie().some((value) => value.startsWith(`${secure.grantCookieName(freshish.loginId)}=`) && value.includes('Max-Age=0')))
+  revoked.ids.clear()
+
+  // Within the 1 s expiry buffer refreshes instead of risking a boundary 503.
+  const nearExpiry = session({ loginId: 'b'.repeat(32), expiresAt: Date.now() + 1_000, refreshToken: 'skip-near-expiry' })
+  const buffered = await run(nearExpiry, { skipRefresh: true })
+  assert.equal(buffered.response.status, 200)
+  assert.equal(calls(), 1)
+  assert.equal(buffered.seen.accessToken, 'rotated-access')
+
+  // Already-expired grant still refreshes instead of returning 503.
+  const expired = session({ expiresAt: Date.now() - 1000, refreshToken: 'skip-expired' })
+  const renewed = await run(expired, { skipRefresh: true })
+  assert.equal(renewed.response.status, 200)
+  assert.equal(calls(), 2)
+  assert.equal(renewed.seen.accessToken, 'rotated-access')
+})
+
+test('withRequestSession applies fx0_team choice for the matching login without re-unsealing the grant', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('fresh grant makes no network call'))
+  const data = session({ expiresAt: Date.now() + 3600_000 })
+  const grant = await secure.sealSessionCookie(data)
+  const ownChoice = await secure.teamCookie(data.loginId, { teamId: 'team_picked', teamSlug: 'picked' })
+  const otherChoice = await secure.teamCookie('f'.repeat(32), { teamId: 'team_other', teamSlug: 'other' })
+  const read = async (choice) => {
+    let seen
+    await withRequestSession((_req, current) => { seen = current; return new Response(null) })(
+      new NextRequest('https://fx0.example/api/sessions', {
+        headers: { cookie: `${protocol.SESSION_COOKIE_NAME}=${data.loginId}; ${grant.cookieName}=${grant.value}${choice ? `; ${choice.cookieName}=${choice.value}` : ''}` },
+      }))
+    return seen
+  }
+  assert.equal((await read(ownChoice)).teamId, 'team_picked')
+  assert.equal((await read(otherChoice)).teamId, 'team_granted')
+  assert.equal((await read(null)).teamId, 'team_granted')
 })

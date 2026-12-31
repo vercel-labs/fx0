@@ -28,9 +28,49 @@ function redisConfig(): { url: string; token: string } {
   return { url, token }
 }
 
+// Per-HTTP-request deadline on the default non-blocking client, shared across
+// @upstash/redis's default retries (not per-attempt), so a hung call cannot
+// stall an SSE stream or handler; BLPOP uses raw fetch below.
+const REDIS_TIMEOUT_MS = 8_000
+
 export function redis(): Redis {
-  if (!client) client = new Redis(redisConfig())
+  if (!client) {
+    client = new Redis({
+      ...redisConfig(),
+      signal: () => AbortSignal.timeout(REDIS_TIMEOUT_MS),
+    })
+  }
   return client
+}
+
+const shaCache = new Map<string, string>()
+const NOSCRIPT_ERROR = /^(?:Command failed:\s*)?NOSCRIPT\b/
+
+// Cache Lua script SHA-1 digests and run via EVALSHA, falling back to EVAL only
+// on an anchored Redis NOSCRIPT error. Avoids @upstash/redis Script.exec's
+// unanchored `.includes('noscript')`, which can spuriously retry non-idempotent
+// scripts when a co-batched error echoes `<noscript>`. Falls back to eval() for
+// minimal test doubles without evalsha.
+export async function evalScript<T>(
+  source: string,
+  keys: string[],
+  args: string[],
+  target: Redis = redis(),
+): Promise<T> {
+  if (typeof target.evalsha !== 'function') return target.eval<string[], T>(source, keys, args)
+  let sha = shaCache.get(source)
+  if (!sha) {
+    sha = createHash('sha1').update(source).digest('hex')
+    shaCache.set(source, sha)
+  }
+  try {
+    return await target.evalsha<string[], T>(sha, keys, args)
+  } catch (error) {
+    if (error instanceof Error && error.name !== 'UpstashJSONParseError' && NOSCRIPT_ERROR.test(error.message)) {
+      return target.eval<string[], T>(source, keys, args)
+    }
+    throw error
+  }
 }
 
 // Bounded read client for streaming tail reads so a stalled Upstash response
@@ -267,7 +307,7 @@ export async function submitPrompt(
         bytes: Buffer.byteLength(design.text),
       }
     : null
-  const raw = await redis().eval<unknown[], unknown>(
+  const raw = await evalScript<unknown>(
     SUBMIT_PROMPT,
     [
       key(sessionId, 'message-seq'), key(sessionId, 'event-seq'), key(sessionId, 'events'),
@@ -311,7 +351,7 @@ export async function appendEvent(
   entry: Omit<StreamItem, 'seq' | 'at'> & { at?: number },
 ): Promise<StreamItem> {
   const now = entry.at ?? Date.now()
-  const raw = await redis().eval<unknown[], unknown>(
+  const raw = await evalScript<unknown>(
     APPEND_EVENT,
     [key(sessionId, 'event-seq'), key(sessionId, 'events'), key(sessionId, 'state'), key(sessionId, 'deleting')],
     [JSON.stringify({ ...entry, at: now }), sessionId, String(now)],
@@ -357,13 +397,13 @@ return 1
 `
 
 export async function publishTranscriptSnapshot(id: string, snapshot: TranscriptSnapshot): Promise<void> {
-  await redis().eval(PUBLISH_TRANSCRIPT, [key(id, 'transcript'), key(id, 'events'), key(id, 'deleting')],
+  await evalScript<number>(PUBLISH_TRANSCRIPT, [key(id, 'transcript'), key(id, 'events'), key(id, 'deleting')],
     [String(snapshot.lastSeq), JSON.stringify(snapshot)])
 }
 
 export const readTranscript = createTranscriptReader({
   async read(id) {
-    const [previous, tail, fields, busy] = await redis().eval<unknown[], [unknown, unknown[], string[], number]>(
+    const [previous, tail, fields, busy] = await evalScript<[unknown, unknown[], string[], number]>(
       READ_TRANSCRIPT, [key(id, 'transcript'), key(id, 'events'), key(id, 'state'), key(id, 'active')], [])
     const values: Record<string, string> = {}
     for (let i = 0; i < fields.length; i += 2) values[fields[i]] = fields[i + 1]
@@ -385,7 +425,7 @@ if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 return redis.call('INCR', KEYS[1])
 `
 export async function nextQuestionId(sessionId: string): Promise<number> {
-  const id = await redis().eval<unknown[], number>(NEXT_QUESTION_ID,
+  const id = await evalScript<number>(NEXT_QUESTION_ID,
     [key(sessionId, 'question-seq'), key(sessionId, 'deleting')], [])
   if (!id) throw new SessionCleanupError()
   return id
@@ -466,7 +506,7 @@ export async function writeSpeculativeCaptureRedis(
   shot: SpeculativeShot,
 ): Promise<boolean> {
   const payload = JSON.stringify({ ...shot, revision } satisfies StoredSpeculativeShot)
-  return (await redis().eval<unknown[], number>(
+  return (await evalScript<number>(
     WRITE_SPEC_CAPTURE,
     [key(sessionId, 'deleting'), key(sessionId, 'state'), specRedisKey(sessionId, full)],
     [String(revision), payload, String(SPEC_TTL_SECONDS)],
@@ -514,7 +554,7 @@ const READ_DESIGN_ARTIFACT_AT = `return {redis.call('GET', KEYS[1]), redis.call(
 // The live design with its revision, read together: publishing writes both in one
 // script, so the pair always matches.
 export async function readDesignArtifactAt(sessionId: string): Promise<{ html: string | null; revision: number }> {
-  const [html, revision] = await redis().eval<unknown[], [unknown, unknown]>(
+  const [html, revision] = await evalScript<[unknown, unknown]>(
     READ_DESIGN_ARTIFACT_AT,
     [key(sessionId, 'design-artifact'), key(sessionId, 'state')],
     [],
@@ -562,7 +602,7 @@ return 'claimed'
 `
 
 export async function claimSessionCleanup(sessionId: string, token: string): Promise<'claimed' | 'busy' | 'missing'> {
-  return redis().eval<unknown[], 'claimed' | 'busy' | 'missing'>(CLAIM_CLEANUP,
+  return evalScript<'claimed' | 'busy' | 'missing'>(CLAIM_CLEANUP,
     [key(sessionId, 'state'), key(sessionId, 'active'), key(sessionId, 'cleanup'), key(sessionId, 'deleting')],
     [token, String(LEASE_MS)],
   )
@@ -574,7 +614,7 @@ redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return 1
 `
 export async function renewSessionCleanup(sessionId: string, token: string): Promise<boolean> {
-  return (await redis().eval<unknown[], number>(RENEW_CLEANUP,
+  return (await evalScript<number>(RENEW_CLEANUP,
     [key(sessionId, 'cleanup')], [token, String(LEASE_MS)])) === 1
 }
 
@@ -589,7 +629,7 @@ return 1
 `
 
 export async function finishSessionCleanup(sessionId: string, token: string, libfxSessionId: string | null): Promise<boolean> {
-  return (await redis().eval<unknown[], number>(FINISH_CLEANUP,
+  return (await evalScript<number>(FINISH_CLEANUP,
     [key(sessionId, 'cleanup'), key(sessionId, 'state'), key(sessionId, 'active'),
       ...SESSION_PARTS.map((part) => key(sessionId, part)),
       ...(libfxSessionId ? [prefixed(`libfx-session:${libfxSessionId}`)] : [])],
@@ -603,7 +643,7 @@ redis.call('DEL', KEYS[1])
 return 1
 `
 export async function releaseSessionCleanup(sessionId: string, token: string): Promise<void> {
-  await redis().eval<unknown[], number>(RELEASE_CLEANUP, [key(sessionId, 'cleanup')], [token])
+  await evalScript<number>(RELEASE_CLEANUP, [key(sessionId, 'cleanup')], [token])
 }
 
 // Caller supplies IDs already selected by account ownership. Batch metadata,
@@ -648,7 +688,7 @@ export async function updateSession(
 ): Promise<void> {
   const values: Record<string, string> = {}
   for (const [name, value] of Object.entries(fields)) values[name] = value == null ? '' : String(value)
-  const updated = await redis().eval<unknown[], number>(
+  const updated = await evalScript<number>(
     UPDATE_SESSION,
     [key(sessionId, 'state'), key(sessionId, 'deleting')],
     [sessionId, String(Date.now()), JSON.stringify(values)],
@@ -728,14 +768,14 @@ return 1
 const dailyAssetKey = (userId: string, now: number) => prefixed(`user:${userId}:assets:${new Date(now).toISOString().slice(0, 10)}`)
 
 export async function reserveDesignAssets(sessionId: string, userId: string, count: number, now = Date.now()): Promise<'ok' | 'chat' | 'daily'> {
-  const result = await redis().eval<string[], 'ok' | 'chat' | 'daily' | 'deleted'>(RESERVE_ASSETS,
+  const result = await evalScript<'ok' | 'chat' | 'daily' | 'deleted'>(RESERVE_ASSETS,
     [key(sessionId, 'asset-count'), dailyAssetKey(userId, now), key(sessionId, 'deleting')], [String(count), String(MAX_CHAT_ASSETS), String(MAX_DAILY_ASSETS)])
   if (result === 'deleted') throw new SessionCleanupError()
   return result
 }
 
 export async function releaseDesignAssets(sessionId: string, userId: string, count: number, now = Date.now()): Promise<void> {
-  await redis().eval<string[], number>(RELEASE_ASSETS, [key(sessionId, 'asset-count'), dailyAssetKey(userId, now)], [String(count)])
+  await evalScript<number>(RELEASE_ASSETS, [key(sessionId, 'asset-count'), dailyAssetKey(userId, now)], [String(count)])
 }
 
 const RECORD_ASSETS = `
@@ -746,7 +786,7 @@ return 1
 
 export async function recordDesignAssets(sessionId: string, assets: { handle: string; mimeType: string; bytes: number }[]): Promise<void> {
   if (!assets.length) return
-  const recorded = await redis().eval<unknown[], number>(RECORD_ASSETS,
+  const recorded = await evalScript<number>(RECORD_ASSETS,
     [key(sessionId, 'assets'), key(sessionId, 'deleting')],
     [JSON.stringify(Object.fromEntries(assets.map(({ handle, mimeType, bytes }) => [handle, { mimeType, bytes }])))])
   if (recorded !== 1) throw new SessionCleanupError()
@@ -767,7 +807,7 @@ return 1
 `
 
 export async function queueDesignAssetCleanup(cleanup: DesignAssetCleanup): Promise<void> {
-  await redis().eval<unknown[], number>(QUEUE_ASSET_CLEANUP,
+  await evalScript<number>(QUEUE_ASSET_CLEANUP,
     [assetCleanupKey(), assetCleanupReceipt(cleanup)], [String(Date.now()), JSON.stringify(cleanup)])
 }
 
@@ -780,7 +820,7 @@ return pending
 export async function pendingDesignAssetCleanups(): Promise<DesignAssetCleanup[]> {
   // Rotate attempted jobs behind newer ones without recreating a completed job
   // after an ambiguous completion response. Overlapping workers are safe below.
-  return redis().eval<unknown[], DesignAssetCleanup[]>(PENDING_ASSET_CLEANUPS, [assetCleanupKey()], [String(Date.now())])
+  return evalScript<DesignAssetCleanup[]>(PENDING_ASSET_CLEANUPS, [assetCleanupKey()], [String(Date.now())])
 }
 
 const FINISH_ASSET_CLEANUP = `
@@ -798,7 +838,7 @@ return 1
 export async function finishDesignAssetCleanup(cleanup: DesignAssetCleanup): Promise<void> {
   // The receipt outlives any request retry. Even an enqueue whose response was
   // lost cannot recreate this job or refund a completed rollback a second time.
-  await redis().eval<unknown[], number>(FINISH_ASSET_CLEANUP,
+  await evalScript<number>(FINISH_ASSET_CLEANUP,
     [key(cleanup.sessionId, 'asset-count'), dailyAssetKey(cleanup.userId, cleanup.reservedAt), key(cleanup.sessionId, 'assets'), assetCleanupKey(), assetCleanupReceipt(cleanup)],
     [JSON.stringify(cleanup), JSON.stringify(cleanup.handles)])
 }
@@ -841,7 +881,7 @@ export async function publishDesignArtifact(
     if (unknown) return { ok: false, reason: 'invalid', error: `fx0-asset:${unknown} is not an image attached to this chat` }
   }
 
-  const raw = await redis().eval<unknown[], unknown>(
+  const raw = await evalScript<unknown>(
     PUBLISH_DESIGN_ARTIFACT,
     [
       key(sessionId, 'deleting'),
@@ -896,7 +936,7 @@ redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 return 1
 `
 export async function setActiveQuestion(sessionId: string, question: ActiveQuestion): Promise<void> {
-  const set = await redis().eval<unknown[], number>(SET_QUESTION,
+  const set = await evalScript<number>(SET_QUESTION,
     [key(sessionId, 'active-question'), key(sessionId, 'deleting')],
     [JSON.stringify(question), String(QUESTION_WAIT_MS)])
   if (!set) throw new SessionCleanupError()
@@ -916,7 +956,7 @@ redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
 return 1
 `
 export async function answerActiveQuestion(sessionId: string, qid: number, answers: Record<string, string>): Promise<boolean> {
-  return (await redis().eval<unknown[], number>(ANSWER_QUESTION,
+  return (await evalScript<number>(ANSWER_QUESTION,
     [key(sessionId, 'active-question'), key(sessionId, 'answer')],
     [String(qid), JSON.stringify({ qid, answers }), String(QUESTION_WAIT_MS)])) === 1
 }
@@ -929,7 +969,7 @@ redis.call('DEL', KEYS[1])
 return value
 `
 export async function takeAnswer(sessionId: string, qid: number): Promise<Record<string, string> | null> {
-  const raw = await redis().eval<unknown[], unknown>(TAKE_ANSWER, [key(sessionId, 'answer')], [String(qid)])
+  const raw = await evalScript<unknown>(TAKE_ANSWER, [key(sessionId, 'answer')], [String(qid)])
   return raw == null || raw === false ? null : parseJson<{ answers: Record<string, string> }>(raw).answers
 }
 
@@ -942,7 +982,7 @@ redis.call('DEL', KEYS[1])
 return 1
 `
 export async function clearActiveQuestion(sessionId: string, qid: number): Promise<boolean> {
-  return (await redis().eval<unknown[], number>(CLEAR_QUESTION, [key(sessionId, 'active-question')], [String(qid)])) === 1
+  return (await evalScript<number>(CLEAR_QUESTION, [key(sessionId, 'active-question')], [String(qid)])) === 1
 }
 
 export interface CaptureShot {
@@ -983,7 +1023,7 @@ redis.call('DEL', KEYS[2])
 return 1
 `
 export async function openCapture(sessionId: string, cid: string): Promise<void> {
-  const set = await redis().eval<unknown[], number>(OPEN_CAPTURE,
+  const set = await evalScript<number>(OPEN_CAPTURE,
     [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid), key(sessionId, 'deleting')],
     [cid, String(CAPTURE_ACK_MS + CAPTURE_WAIT_MS)])
   if (!set) throw new SessionCleanupError()
@@ -1013,7 +1053,7 @@ export async function openAndEmitCapture(
   entry: Omit<StreamItem, 'seq' | 'at' | 'artifactRevision'> & { at?: number },
 ): Promise<{ revision: number; event: StreamItem } | null> {
   const now = entry.at ?? Date.now()
-  const raw = await redis().eval<unknown[], unknown>(
+  const raw = await evalScript<unknown>(
     OPEN_AND_EMIT_CAPTURE,
     [
       key(sessionId, 'event-seq'),
@@ -1054,7 +1094,7 @@ async function replyCapture(sessionId: string, cid: string, reply: { kind: 'ack'
     void closeCapture(sessionId, cid).catch(() => {})
     return true
   }
-  return (await redis().eval<unknown[], number>(REPLY_CAPTURE,
+  return (await evalScript<number>(REPLY_CAPTURE,
     [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid), captureWakeChannel(sessionId, cid)],
     [cid, JSON.stringify({ cid, ...reply }), String(CAPTURE_ACK_MS + CAPTURE_WAIT_MS), reply.kind === 'ack' ? '0' : '1'])) === 1
 }
@@ -1175,7 +1215,7 @@ export async function closeCapture(sessionId: string, cid: string): Promise<bool
   const existing = captureWaiters.get(cid)
   if (existing && existing.sessionId === sessionId) existing.settled = true
   try {
-    return (await redis().eval<unknown[], number>(CLOSE_CAPTURE, [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid)], [cid])) === 1
+    return (await evalScript<number>(CLOSE_CAPTURE, [captureKey(sessionId, cid), captureRepliesKey(sessionId, cid)], [cid])) === 1
   } finally {
     if (captureWaiters.get(cid)?.sessionId === sessionId) captureWaiters.delete(cid)
   }
@@ -1193,7 +1233,7 @@ redis.call('SET', KEYS[3], ARGV[2])
 return ARGV[1]
 `
 export async function bindLibfxSession(sessionId: string, candidate: string): Promise<string> {
-  const bound = await redis().eval<unknown[], unknown>(BIND_LIBFX_SESSION,
+  const bound = await evalScript<unknown>(BIND_LIBFX_SESSION,
     [key(sessionId, 'state'), key(sessionId, 'deleting'), prefixed(`libfx-session:${candidate}`)],
     [candidate, sessionId])
   if (typeof bound !== 'string') throw new SessionCleanupError()
@@ -1296,7 +1336,7 @@ export async function projectEvents(
   entries: (Omit<StreamItem, 'seq'>)[],
   starts: Record<number, TurnStart> = {},
 ): Promise<StreamItem[] | null> {
-  const raw = await redis().eval<unknown[], unknown>(PROJECT_EVENTS,
+  const raw = await evalScript<unknown>(PROJECT_EVENTS,
     [key(sessionId, 'event-seq'), key(sessionId, 'events'), key(sessionId, 'state'), key(sessionId, 'deleting'),
       key(sessionId, 'projected'), key(sessionId, 'draft'), key(sessionId, 'draft-chunks'),
       key(sessionId, 'active'), key(sessionId, 'turn-work'), key(sessionId, 'turn-designs'), key(sessionId, 'design-artifact')],
@@ -1334,6 +1374,6 @@ redis.call('HDEL', KEYS[2], ARGV[1])
 return 1
 `
 export async function finishTurnWork(sessionId: string, turnId: number): Promise<void> {
-  await redis().eval<unknown[], number>(FINISH_TURN_WORK,
+  await evalScript<number>(FINISH_TURN_WORK,
     [key(sessionId, 'turn-work'), key(sessionId, 'turn-designs')], [String(turnId)])
 }

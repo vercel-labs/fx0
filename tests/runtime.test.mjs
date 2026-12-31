@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 
@@ -778,10 +779,91 @@ test('a turn Gateway refused ends as an error with the reason the agent\'s fetch
   assert.deepEqual(projector.itemsOf({ type: 'text_delta', messageId: 'other', delta: 'x' }, 5), [], 'lines of turns fx0 did not start are skipped')
 })
 
+test('ask_user_question does not leak abort listeners across ticks and wakes immediately on same-instance answer', async (t) => {
+  const f = fixture(t)
+  runtime.agent()
+  const ask = f.agentOptions.tools.find((tool) => tool.name === 'ask_user_question')
+  const controller = new AbortController()
+  const ctx = { signal: controller.signal, executionId: 'call-leak', sessionId: 'wrun_1', context: { chatId: 'leak-chat', turnId: 1 } }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let polls = 0
+  const origTake = f.journal.takeAnswer
+  f.journal.takeAnswer = async (...args) => { polls += 1; return origTake(...args) }
+
+  const asking = ask.execute({ questions: [{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }] }, ctx)
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate)
+  assert.equal(polls, 1)
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 1)
+
+  for (let i = 0; i < 10; i++) {
+    t.mock.timers.tick(1000)
+    for (let j = 0; j < 3; j++) await new Promise(setImmediate)
+  }
+  assert.ok(polls >= 10, 'still polls periodically for cross-instance answers')
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 1, 'abort listener count stays 1 across ticks')
+
+  // Same-instance answer wakes without advancing the 1000ms timer.
+  const host = getSession('leak-chat')
+  assert.equal(await runtime.answerQuestion(host, 7, { 'Pick?': 'A' }), true)
+  const result = await asking
+  assert.match(JSON.stringify(result), /A/)
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0, 'abort listener is removed after resolving')
+})
+
+test('finishTurns writes generation and turn history concurrently and skips readSession when settings are stored', async (t) => {
+  const f = fixture(t)
+  const host = boundHost('parallel-finish')
+  let sessionReads = 0
+  f.journal.readSession = async () => { sessionReads += 1; return f.stored }
+  f.journal.readTurnWork = async () => [{
+    turnId: 1,
+    type: 'done',
+    stopReason: 'end_turn',
+    at: 20,
+    turn: { id: 1, startedAt: 10, billingTeamId: 'team_a', prompt: 'Hi', startSeq: 1, settings: { model: 'm', effort: 'low', fast: true } },
+    design: { revision: 1, html: '<!doctype html><html></html>' },
+  }]
+  const started = []
+  let releaseGen
+  let releaseTurn
+  f.history.recordGeneration = async () => { started.push('gen'); await new Promise((r) => { releaseGen = r }); return true }
+  f.history.recordTurn = async () => { started.push('turn'); await new Promise((r) => { releaseTurn = r }); return true }
+
+  const finishing = projector.finishTurns(host)
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate)
+  assert.deepEqual(started.sort(), ['gen', 'turn'], 'both history writes start before either resolves')
+  releaseTurn()
+  releaseGen()
+  await finishing
+  assert.equal(sessionReads, 0, 'readSession is skipped when all pending turns already carry settings')
+})
+
 test('a message that joins the running turn is shown as part of that turn', () => {
   assert.deepEqual(
     projector.itemsOf({ type: 'user_message', messageId: 'm2', id: 'm3', text: '[Ada] make it teal' }, 5),
     [{ type: 'status', id: 3, turnId: 2, text: 'steering the running turn', at: 5 }],
   )
   assert.deepEqual(projector.itemsOf({ type: 'user_message', messageId: 'm2', text: 'no id' }, 5), [], 'steering fx0 did not send is skipped')
+})
+
+test('warmChat runs hydrateSession and agent().newSessionId() in parallel', async (t) => {
+  const f = fixture(t, { preferredModel: 'test/warm', libfxSessionId: null })
+  const host = boundHost('warm-chat')
+  let releaseRead
+  f.journal.readSession = () => new Promise((resolve) => { releaseRead = () => resolve(f.stored) })
+  let newSessionCalled = false
+  const origCreate = f.libfx.createFxAgent
+  f.libfx.createFxAgent = (options) => {
+    const created = origCreate(options)
+    return {
+      ...created,
+      newSessionId: async () => { newSessionCalled = true; return created.newSessionId() },
+    }
+  }
+  const warming = runtime.warmChat(host)
+  await until(() => newSessionCalled, 'newSessionId started before readSession resolved')
+  assert.equal(newSessionCalled, true)
+  releaseRead()
+  await warming
+  assert.equal(host.preferredModel, 'test/warm')
 })

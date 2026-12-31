@@ -27,7 +27,6 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
 after(() => hooks.deregister())
 const { default: ChatApp } = await import(pathToFileURL(join(output, 'components/chat-app.js')).href)
 const { default: Composer } = await import(pathToFileURL(join(output, 'components/composer.js')).href)
-const { default: SignInDialog } = await import(pathToFileURL(join(output, 'components/sign-in-dialog.js')).href)
 const { default: Transcript } = await import(pathToFileURL(join(output, 'components/transcript.js')).href)
 const { default: PreviewPane } = await import(pathToFileURL(join(output, 'components/preview-pane.js')).href)
 const { compactTranscript } = await import(pathToFileURL(join(output, 'lib/transcript.js')).href)
@@ -38,6 +37,7 @@ const { default: ImagePreview } = await import(pathToFileURL(join(output, 'compo
 const { default: HowItWorks, REPO_URL } = await import(pathToFileURL(join(output, 'components/how-it-works.js')).href)
 const { AUTH_REQUIRED_EVENT } = await import(pathToFileURL(join(output, 'components/auth-ui.js')).href)
 const { saveGuestDraft, GUEST_DRAFT_KEY } = await import(pathToFileURL(join(output, 'components/guest-draft.js')).href)
+const { splitMarkdownBlocks } = await import(pathToFileURL(join(output, 'components/markdown.js')).href)
 
 // Drive the compiled components' actual hooks and handlers without introducing a
 // DOM dependency. This is not browser/focus-trap coverage; Radix owns that behavior.
@@ -159,7 +159,7 @@ function mount(t, ui, data = guestBoot, { booted = true } = {}) {
     account() { adopt(initial.account, account); tree = chat.render(initial); composerTree = composer.render(composerProps()); chat.flush() },
     boot() { boot(); tree = chat.render(initial); composerTree = composer.render(composerProps()); chat.flush() },
     render() { tree = chat.render(initial); composerTree = composer.render(composerProps()); return tree },
-    dialog() { return find(tree, (node) => node.type === SignInDialog).props },
+    dialog() { return find(tree, (node) => typeof node.props?.onSignIn === 'function' && 'reauthorize' in node.props)?.props ?? { open: false } },
     handle() { return composerProps().ref.current },
     send() { find(composerTree, (node) => node.props?.['aria-label'] === 'Send message').props.onClick({ detail: 0 }) },
     tree: () => tree,
@@ -1210,6 +1210,9 @@ test('oversized OAuth draft blocks navigation visibly rather than losing text or
   app.render()
   app.send()
   app.render()
+  // Composer blocks sending past 256 KiB before opening the dialog; open it explicitly as a visitor clicking Sign in would.
+  find(app.tree(), (node) => node.type === Sidebar).props.onSignIn()
+  app.render()
   const allowed = app.dialog().onSignIn()
   app.render()
   assert.equal(allowed, false)
@@ -1489,4 +1492,48 @@ test('a signed-in chat can open the model picker while a reply is generating', a
   const picker = find(app.composerTree(), (node) => node.props?.['aria-label']?.startsWith?.('Model: '))
   assert.ok(picker)
   assert.equal(picker.props.disabled, false)
+})
+
+test('splitMarkdownBlocks stays linear on pathological input and falls back on fence-breakout constructs', () => {
+  assert.deepEqual(splitMarkdownBlocks('hello\n\nworld'), ['hello\n', 'world'])
+  assert.deepEqual(splitMarkdownBlocks('a\r\n\r\nb'), ['a\r\n', 'b'])
+  assert.deepEqual(splitMarkdownBlocks('a\r\rb'), ['a\r', 'b'])
+  assert.deepEqual(splitMarkdownBlocks('- a\n\n- b'), ['- a\n', '- b'])
+  assert.deepEqual(splitMarkdownBlocks('```\n<div>\n> ```\n```\n\nafter'), ['```\n<div>\n> ```\n```\n', 'after'])
+  for (const intact of [
+    '```js\ra\r\rb\r```',
+    '```js\r`not-info`\r\rstill-code\r```',
+    'a\n\u00A0\nb',
+    'a\n\u000C\nb',
+    'a\n\n<div>\n\nb\n</div>',
+    'a\n\n<!--\n\nb\n-->',
+    'a\n\n<?xml\n\nb',
+    'a\n\n</div>\n\nb',
+    'a\n\n ```\n\nb\n```',
+    'a\n\n   ~~~\n\nb',
+    'a\n\n> ```\n\nb',
+    'a\n\n- ```\n\nb',
+    'a\n\n* ~~~\n\nb',
+    'a\n\n+ ```\n\nb',
+    'a\n\n1. ```\n\nb',
+    'a\n\n2) ~~~\n\nb',
+    '[a\\[b\\]]: https://example.com\n\n[a\\[b\\]]',
+    `[${'a'.repeat(999)}]: https://example.com\n\nref`,
+  ]) {
+    assert.deepEqual(splitMarkdownBlocks(intact), [intact], JSON.stringify(intact.slice(0, 40)))
+  }
+  const overLimit = `[${'a'.repeat(1000)}]: https://example.com\n\nref`
+  assert.deepEqual(splitMarkdownBlocks(overLimit), [`[${'a'.repeat(1000)}]: https://example.com\n`, 'ref'])
+  const start = performance.now()
+  for (const evil of [
+    `${'\n['.repeat(50_000)}]:`,
+    '\n['.repeat(50_000),
+    `[${'\\['.repeat(50_000)}]:`,
+    `${'```'}${'a'.repeat(50_000)}`,
+    `${'```'}${'a'.repeat(50_000)}\`\n\nafter`,
+    `${'\n['}${'a'.repeat(999)}`.repeat(50) + ']:',
+  ]) {
+    assert.ok(splitMarkdownBlocks(evil).length >= 1)
+  }
+  assert.ok(performance.now() - start < 500)
 })

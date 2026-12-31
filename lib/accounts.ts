@@ -35,9 +35,11 @@ function decodeSessionCursor(value?: string | null): SessionCursor | null {
   } catch { throw new AuthError(400, 'Invalid chat list cursor') }
 }
 
+const DEFAULT_ACCOUNT_TIMEOUT_MS = 5_000
+
 // Neon HTTP has no request-owned connection or pool to drain. Never issue BEGIN
 // across HTTP calls: writes needing atomicity are expressed as one SQL statement.
-export async function withAccountDatabase<T>(work: (query: AccountQuery) => Promise<T>, { timeoutMs }: { timeoutMs?: number } = {}): Promise<T> {
+export async function withAccountDatabase<T>(work: (query: AccountQuery) => Promise<T>, { timeoutMs = DEFAULT_ACCOUNT_TIMEOUT_MS }: { timeoutMs?: number } = {}): Promise<T> {
   if (typeof window !== 'undefined') throw new Error('Accounts are server only')
   const connectionString = process.env.DATABASE_URL
   if (!connectionString) throw new Error('DATABASE_URL is required')

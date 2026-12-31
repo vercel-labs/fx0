@@ -1,5 +1,5 @@
 import { cacheLife } from 'next/cache.js'
-import { BLANK_IMAGE, googleFontStylesheets, MAX_DESIGN_ARTIFACT_BYTES, MAX_FONT_STYLESHEETS, remoteImagesEnabled, remoteImageUrl, rewriteRemoteImages } from './design-artifact'
+import { MAX_DESIGN_ARTIFACT_BYTES, MAX_FONT_STYLESHEETS, remoteImagesEnabled, remoteImageUrl, scanDesignMedia } from './design-artifact'
 import type { DesignDraftObserver } from './gateway-session'
 import { loadGoogleFontCss } from './google-fonts'
 import { loadRemoteImage, MAX_REMOTE_IMAGES } from './remote-image'
@@ -28,43 +28,61 @@ const SCAN_MS = 250
 // has finished are read, and only the model's markup decides what is fetched.
 export function prefetchRemoteImages(observer: DesignDraftObserver | undefined, load = cachedRemoteImage, loadFonts = cachedGoogleFontCss): DesignDraftObserver | undefined {
   if (!remoteImagesEnabled()) return observer
-  const drafts = new Map<string, { html: string; scannedAt: number }>()
+  const drafts = new Map<string, { html: string; scannedAt: number; scannedLength: number; pending: boolean; closed: boolean }>()
   const started = new Set<string>()
   const fonts = new Set<string>()
-  const scan = (html: string) => {
-    rewriteRemoteImages(html, (url: string) => {
-      if (remoteImageUrl(url) && !started.has(url) && started.size < MAX_REMOTE_IMAGES) {
-        started.add(url)
-        void load(url).catch(() => {})
-      }
-      return BLANK_IMAGE
-    })
-    for (const url of googleFontStylesheets(html)) {
-      if (fonts.has(url) || fonts.size >= MAX_FONT_STYLESHEETS) continue
+  const saturated = () => started.size >= MAX_REMOTE_IMAGES && fonts.size >= MAX_FONT_STYLESHEETS
+  const onImage = (url: string) => {
+    if (remoteImageUrl(url) && !started.has(url) && started.size < MAX_REMOTE_IMAGES) {
+      started.add(url)
+      void load(url).catch(() => {})
+    }
+  }
+  const onFont = (url: string) => {
+    if (!fonts.has(url) && fonts.size < MAX_FONT_STYLESHEETS) {
       fonts.add(url)
       void loadFonts(url).catch(() => {})
     }
   }
+  const scan = (html: string) => {
+    scanDesignMedia(
+      html,
+      started.size < MAX_REMOTE_IMAGES ? onImage : undefined,
+      fonts.size < MAX_FONT_STYLESHEETS ? onFont : undefined,
+    )
+  }
   return {
     delta(callId, chunk) {
       observer?.delta(callId, chunk)
-      const draft = drafts.get(callId) ?? { html: '', scannedAt: 0 }
+      if (!chunk || saturated()) return
+      const draft = drafts.get(callId) ?? { html: '', scannedAt: 0, scannedLength: 0, pending: false, closed: false }
       if (draft.html.length + chunk.length > MAX_DESIGN_ARTIFACT_BYTES) return
       draft.html += chunk
       drafts.set(callId, draft)
-      if (Date.now() - draft.scannedAt < SCAN_MS) return
-      draft.scannedAt = Date.now()
+      const now = Date.now()
+      if (draft.pending || now - draft.scannedAt < SCAN_MS) return
+      draft.scannedAt = now
+      draft.pending = true
       // Off the stream's path: the model's tokens reach libfx before this runs.
       const html = draft.html
-      setImmediate(() => scan(html))
+      setImmediate(() => {
+        draft.pending = false
+        if (draft.closed || html.length <= draft.scannedLength || saturated()) return
+        draft.scannedLength = html.length
+        scan(html)
+      })
     },
     end(callId) {
       const draft = drafts.get(callId)
       drafts.delete(callId)
-      if (draft) scan(draft.html)
+      if (draft) {
+        draft.closed = true
+        if (draft.html.length > draft.scannedLength && !saturated()) scan(draft.html)
+      }
       return observer?.end?.(callId)
     },
     abort() {
+      for (const draft of drafts.values()) draft.closed = true
       drafts.clear()
       return observer?.abort?.()
     },

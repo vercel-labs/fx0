@@ -2,10 +2,10 @@ import { readTranscript } from '../../../lib/journal'
 import { deleteDesignSession } from '../../../lib/agent'
 import { retryDesignAssetCleanup } from '../../../lib/design-assets'
 import { removeOwnedSession } from '../../../lib/accounts'
-import { withSessionRoute } from '../../../lib/route-auth'
+import { forgetSessionOwner, withSessionRoute } from '../../../lib/route-auth'
 import { after } from 'next/server.js'
 
-export const maxDuration = 300
+export const maxDuration = 800
 
 export const GET = withSessionRoute(async (_request, { id }) => {
   return Response.json(await readTranscript(id, after))
@@ -18,6 +18,11 @@ export const DELETE = withSessionRoute(async (_request, { host, id, user }) => {
   if (!await deleteDesignSession(host)) {
     return Response.json({ error: 'Chat is busy; stop the active turn and retry' }, { status: 409 })
   }
-  await removeOwnedSession(user.id, id)
+  forgetSessionOwner(id)
+  try {
+    await removeOwnedSession(user.id, id)
+  } finally {
+    forgetSessionOwner(id)
+  }
   return Response.json({ ok: true })
 })

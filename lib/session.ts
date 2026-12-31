@@ -2,14 +2,12 @@ import { appendEvent } from './journal'
 import { redactSecrets } from './auth-crypto'
 import { sanitizeSessionId } from './session-id'
 import type { StreamItem } from './events'
+// @ts-expect-error Node strip-types tests require the source extension.
+import { DEFAULT_MODEL } from './models-config.ts'
+// @ts-expect-error Node strip-types tests require the source extension.
+export { DEFAULT_MODEL, MAX_TURN_MODEL_STEPS } from './models-config.ts'
 
 const KEY = '__fx0Sessions'
-export const DEFAULT_MODEL = 'anthropic/claude-opus-5.5-fast'
-
-// libfx leaves step budgets to the host. Without this cap, a turn or subagent that
-// keeps calling tools would run, and bill, until the function times out. The
-// agent's fetch enforces it (libfx-agent.ts).
-export const MAX_TURN_MODEL_STEPS = 64
 
 // Instance id distinguishes function instances in logs — a different instance
 // id mid-conversation is the multi-instance split made visible.

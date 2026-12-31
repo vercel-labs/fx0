@@ -90,3 +90,12 @@ test('a send interrupted by sign-in keeps its design.md and resumes once', () =>
   saveGuestDraft(store, draft, 100)
   assert.equal(takeGuestDraft(store, 101).submit, false)
 })
+
+test('saveGuestDraft rejects non-finite and precision-losing extreme timestamps', () => {
+  for (const now of [Number.MAX_VALUE, -Number.MAX_VALUE, 1e22, -1e22, Infinity, -Infinity, NaN]) {
+    const store = storage()
+    store.setItem(GUEST_DRAFT_KEY, JSON.stringify(envelope))
+    assert.equal(saveGuestDraft(store, draft, now), false, String(now))
+    assert.equal(store.getItem(GUEST_DRAFT_KEY), null, String(now))
+  }
+})
