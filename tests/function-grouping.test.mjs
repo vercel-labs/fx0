@@ -23,3 +23,30 @@ test('the screenshot upload shares the prompt route\'s function configuration', 
 test('the capture runtime shares the prompt route\'s function configuration', async () => {
   assert.equal(await maxDuration('capture-runtime'), await maxDuration('prompt'))
 })
+
+const PROMPT_POOL_ROUTES = [
+  'answer',
+  'artifact',
+  'artifact-frame',
+  'artifact-image',
+  'cancel',
+  'capture',
+  'capture-runtime',
+  'credits',
+  'debug',
+  'events',
+  'model',
+  'models',
+  'session',
+  'sessions',
+  'teams',
+  'warm',
+]
+
+test('dynamic API routes share the prompt route\'s Fluid function pool (maxDuration = 800)', async () => {
+  const expected = await maxDuration('prompt')
+  assert.equal(expected, 800)
+  for (const route of PROMPT_POOL_ROUTES) {
+    assert.equal(await maxDuration(route), expected, `${route} shares prompt maxDuration`)
+  }
+})

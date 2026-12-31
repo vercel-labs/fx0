@@ -218,10 +218,12 @@ async function hydrateSession(host: SessionState): Promise<StoredSession | null>
 
 // Warm-up while the user types: the chat's state and the process's agent.
 export async function warmChat(host: SessionState): Promise<void> {
-  await hydrateSession(host)
-  // newSessionId() loads libfx's durable backend (about 330 ms of module loading on a
-  // new instance) and returns an id without writing anything; the id is discarded.
-  await agent().newSessionId()
+  await Promise.all([
+    hydrateSession(host),
+    // newSessionId() loads libfx's durable backend (about 330 ms of module loading on a
+    // new instance) and returns an id without writing anything; the id is discarded.
+    agent().newSessionId(),
+  ])
 }
 
 // Prompts this instance has submitted; the first one also pays for loading
@@ -344,18 +346,33 @@ const followers = new Map<string, Promise<void>>()
 // Copies the chat's libfx stream into its transcript until the chat stays idle
 // for idleMs or the signal aborts. One follower per chat per process; the
 // cursor check keeps followers in other processes from writing a line twice.
+// Skips instantiating libfx (and its lazy durable backend) for inactive chats
+// whose latest non-settings event already ended a turn.
 export function followChat(host: SessionState, { idleMs = 20_000, signal }: { idleMs?: number; signal?: AbortSignal } = {}): Promise<void> {
   const running = followers.get(host.id)
   if (running) return running
-  const follow = (async () => {
-    const stored = await readSession(host.id)
+  return (async () => {
+    const [stored, active, seq] = await Promise.all([
+      readSession(host.id),
+      getActiveTurn(host.id),
+      currentSeq(host.id),
+    ])
     if (!stored?.libfxSessionId) return
-    await project(agent(), host, stored.libfxSessionId, { idleMs, signal })
-  })()
-    .catch((error) => log(host.id, 'follow:error', { error: errorText(error) }))
-    .finally(() => followers.delete(host.id))
-  followers.set(host.id, follow)
-  return follow
+    if (!active) {
+      if (seq <= 0) return
+      const recent = await readEvents(host.id, Math.max(0, seq - 10))
+      const last = recent.findLast((item) => !(item.type === 'status' && item.turnId == null))
+      if (!last && recent.length === 0) return
+      if (last && (last.type === 'done' || (last.type === 'error' && last.turnId != null))) return
+    }
+    const existing = followers.get(host.id)
+    if (existing) return existing
+    const follow = project(agent(), host, stored.libfxSessionId, { idleMs, signal })
+      .catch((error) => log(host.id, 'follow:error', { error: errorText(error) }))
+      .finally(() => followers.delete(host.id))
+    followers.set(host.id, follow)
+    return follow
+  })().catch((error) => log(host.id, 'follow:error', { error: errorText(error) }))
 }
 
 // libfx knows which turn is open; fx0's running marker can lag it or outlive its

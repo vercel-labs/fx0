@@ -1,8 +1,8 @@
 import { connection } from 'next/server.js'
 import { featuredModels } from '../../../lib/featured-models'
-import { DEFAULT_MODEL } from '../../../lib/session'
+import { DEFAULT_MODEL } from '../../../lib/models-config'
 
-export const maxDuration = 60
+export const maxDuration = 800
 
 export interface ModelCatalog {
   models: string[]

@@ -2,7 +2,7 @@ import { debugState } from '../../../lib/agent'
 import type { StreamItem } from '../../../lib/events'
 import { withSessionRoute } from '../../../lib/route-auth'
 
-export const maxDuration = 60
+export const maxDuration = 800
 
 function journalDetail(event: StreamItem): string {
   if (event.type === 'artifact') return `version ${event.artifactRevision ?? '?'}`

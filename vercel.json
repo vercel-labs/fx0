@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "fluid": true,
+  "regions": ["iad1"],
   "functions": {
     "app/api/libfx/route.ts": {
       "experimentalTriggers": [

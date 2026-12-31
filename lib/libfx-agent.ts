@@ -50,14 +50,270 @@ export function modelStepName(sender: string, body: unknown): string {
   return `${sender}:${createHash('sha256').update(JSON.stringify(prompt)).digest('base64url').slice(0, 22)}`
 }
 
+const utf8 = new TextDecoder()
+
 // libfx sends the body as bytes (a Buffer), not a string.
 function requestJson(body: unknown): unknown {
   try {
     if (typeof body === 'string') return JSON.parse(body)
-    if (body instanceof ArrayBuffer) return JSON.parse(new TextDecoder().decode(body))
-    if (ArrayBuffer.isView(body)) return JSON.parse(new TextDecoder().decode(body))
+    if (body instanceof ArrayBuffer) return JSON.parse(utf8.decode(body))
+    if (ArrayBuffer.isView(body)) return JSON.parse(utf8.decode(body))
   } catch { /* libfx validates its own body */ }
   return null
+}
+
+const PROMPT_KEY = Buffer.from('"prompt"')
+const ROLE_KEY = Buffer.from('"role"')
+const USER_VAL = Buffer.from('"user"')
+const ASSISTANT_VAL = Buffer.from('"assistant"')
+
+function isWs(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d
+}
+
+function skipWs(bytes: Buffer, i: number): number {
+  while (i < bytes.length && isWs(bytes[i])) i++
+  return i
+}
+
+function hasBackslash(bytes: Buffer, start: number, end: number): boolean {
+  const index = bytes.indexOf(0x5c, start)
+  return index >= 0 && index < end
+}
+
+function matchesToken(bytes: Buffer, start: number, end: number, token: Buffer): boolean {
+  return end - start === token.length && bytes.compare(token, 0, token.length, start, end) === 0
+}
+
+function skipJsonString(bytes: Buffer, start: number): number {
+  let i = start + 1
+  while (i < bytes.length) {
+    const quote = bytes.indexOf(0x22, i)
+    if (quote < 0) return -1
+    let slashes = 0
+    for (let j = quote - 1; j > start && bytes[j] === 0x5c; j--) slashes++
+    if ((slashes & 1) === 0) return quote + 1
+    i = quote + 1
+  }
+  return -1
+}
+
+// Skips one JSON value iteratively. When `compact` is true, any unquoted whitespace
+// fails the scan so the caller falls back to canonical JSON.parse + JSON.stringify.
+function skipJsonValue(bytes: Buffer, start: number, compact: boolean): number {
+  let i = start
+  const stack: number[] = []
+  for (;;) {
+    if (i >= bytes.length) return -1
+    const ch = bytes[i]
+    if (isWs(ch)) {
+      if (compact) return -1
+      i++
+      continue
+    }
+    if (ch === 0x22) {
+      i = skipJsonString(bytes, i)
+      if (i < 0) return -1
+    } else if (ch === 0x7b) {
+      i++
+      while (i < bytes.length && isWs(bytes[i])) { if (compact) return -1; i++ }
+      if (bytes[i] === 0x7d) {
+        i++
+      } else {
+        if (bytes[i] !== 0x22) return -1
+        i = skipJsonString(bytes, i)
+        if (i < 0) return -1
+        while (i < bytes.length && isWs(bytes[i])) { if (compact) return -1; i++ }
+        if (bytes[i] !== 0x3a) return -1
+        i++
+        stack.push(0x7d)
+        continue
+      }
+    } else if (ch === 0x5b) {
+      i++
+      while (i < bytes.length && isWs(bytes[i])) { if (compact) return -1; i++ }
+      if (bytes[i] === 0x5d) {
+        i++
+      } else {
+        stack.push(0x5d)
+        continue
+      }
+    } else if (ch === 0x74 && bytes[i + 1] === 0x72 && bytes[i + 2] === 0x75 && bytes[i + 3] === 0x65) {
+      i += 4
+    } else if (ch === 0x66 && bytes[i + 1] === 0x61 && bytes[i + 2] === 0x6c && bytes[i + 3] === 0x73 && bytes[i + 4] === 0x65) {
+      i += 5
+    } else if (ch === 0x6e && bytes[i + 1] === 0x75 && bytes[i + 2] === 0x6c && bytes[i + 3] === 0x6c) {
+      i += 4
+    } else if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      if (ch === 0x2d) i++
+      if (bytes[i] === 0x30) {
+        i++
+      } else if (bytes[i] >= 0x31 && bytes[i] <= 0x39) {
+        while (bytes[i] >= 0x30 && bytes[i] <= 0x39) i++
+      } else {
+        return -1
+      }
+      if (bytes[i] === 0x2e) {
+        i++
+        if (!(bytes[i] >= 0x30 && bytes[i] <= 0x39)) return -1
+        while (bytes[i] >= 0x30 && bytes[i] <= 0x39) i++
+      }
+      if (bytes[i] === 0x65 || bytes[i] === 0x45) {
+        i++
+        if (bytes[i] === 0x2b || bytes[i] === 0x2d) i++
+        if (!(bytes[i] >= 0x30 && bytes[i] <= 0x39)) return -1
+        while (bytes[i] >= 0x30 && bytes[i] <= 0x39) i++
+      }
+    } else {
+      return -1
+    }
+
+    while (stack.length > 0) {
+      while (i < bytes.length && isWs(bytes[i])) { if (compact) return -1; i++ }
+      const close = stack[stack.length - 1]
+      if (bytes[i] === close) {
+        i++
+        stack.pop()
+        continue
+      }
+      if (bytes[i] !== 0x2c) return -1
+      i++
+      if (close === 0x7d) {
+        while (i < bytes.length && isWs(bytes[i])) { if (compact) return -1; i++ }
+        if (bytes[i] !== 0x22) return -1
+        i = skipJsonString(bytes, i)
+        if (i < 0) return -1
+        while (i < bytes.length && isWs(bytes[i])) { if (compact) return -1; i++ }
+        if (bytes[i] !== 0x3a) return -1
+        i++
+      }
+      break
+    }
+    if (stack.length === 0) return i
+  }
+}
+
+function scanMessageRole(bytes: Buffer, start: number): { next: number; role: 'user' | 'assistant' | null } | null {
+  let i = start + 1
+  if (bytes[i] === 0x7d) return { next: i + 1, role: null }
+  let role: 'user' | 'assistant' | null = null
+  for (;;) {
+    if (bytes[i] !== 0x22) return null
+    const keyEnd = skipJsonString(bytes, i)
+    if (keyEnd < 0 || hasBackslash(bytes, i + 1, keyEnd - 1)) return null
+    const isRole = matchesToken(bytes, i, keyEnd, ROLE_KEY)
+    i = keyEnd
+    if (bytes[i] !== 0x3a) return null
+    i++
+    const valStart = i
+    const valEnd = skipJsonValue(bytes, i, true)
+    if (valEnd < 0) return null
+    if (isRole) {
+      if (bytes[valStart] === 0x22) {
+        if (hasBackslash(bytes, valStart + 1, valEnd - 1)) return null
+        role = matchesToken(bytes, valStart, valEnd, USER_VAL)
+          ? 'user'
+          : matchesToken(bytes, valStart, valEnd, ASSISTANT_VAL)
+            ? 'assistant'
+            : null
+      } else {
+        role = null
+      }
+    }
+    i = valEnd
+    if (bytes[i] === 0x7d) return { next: i + 1, role }
+    if (bytes[i] !== 0x2c) return null
+    i++
+  }
+}
+
+function scanCompactPromptArray(bytes: Buffer, start: number): { next: number; steps: number } | null {
+  let i = start + 1
+  if (bytes[i] === 0x5d) return { next: i + 1, steps: 1 }
+  let steps = 1
+  for (;;) {
+    if (bytes[i] === 0x7b) {
+      const message = scanMessageRole(bytes, i)
+      if (!message) return null
+      if (message.role === 'user') steps = 1
+      else if (message.role === 'assistant') steps++
+      i = message.next
+    } else {
+      const next = skipJsonValue(bytes, i, true)
+      if (next < 0) return null
+      i = next
+    }
+    if (bytes[i] === 0x5d) return { next: i + 1, steps }
+    if (bytes[i] !== 0x2c) return null
+    i++
+  }
+}
+
+// Single-pass byte scan for compact `{"prompt":[...]}` bodies so chatFetch avoids
+// decoding, JSON.parse, and JSON.stringify on multi-MB prompt payloads (e.g. images).
+// Returns null for non-compact, escaped-key, duplicate-prompt, or invalid payloads so
+// the caller falls back to the standard JSON.parse / modelStepName path.
+function scanCompactPrompt(bytes: Buffer): { steps: number; promptStart: number; promptEnd: number } | null {
+  let i = skipWs(bytes, 0)
+  if (bytes[i] !== 0x7b) return null
+  i = skipWs(bytes, i + 1)
+  if (bytes[i] === 0x7d) return null
+  let promptStart = -1
+  let promptEnd = -1
+  let steps = 1
+  for (;;) {
+    if (bytes[i] !== 0x22) return null
+    const keyEnd = skipJsonString(bytes, i)
+    if (keyEnd < 0 || hasBackslash(bytes, i + 1, keyEnd - 1)) return null
+    const isPrompt = matchesToken(bytes, i, keyEnd, PROMPT_KEY)
+    i = skipWs(bytes, keyEnd)
+    if (bytes[i] !== 0x3a) return null
+    i = skipWs(bytes, i + 1)
+    if (isPrompt) {
+      if (promptStart >= 0 || bytes[i] !== 0x5b) return null
+      promptStart = i
+      const scanned = scanCompactPromptArray(bytes, i)
+      if (!scanned) return null
+      promptEnd = scanned.next
+      steps = scanned.steps
+      i = scanned.next
+    } else {
+      const next = skipJsonValue(bytes, i, false)
+      if (next < 0) return null
+      i = next
+    }
+    i = skipWs(bytes, i)
+    if (bytes[i] === 0x7d) {
+      i = skipWs(bytes, i + 1)
+      return i === bytes.length && promptStart >= 0 ? { steps, promptStart, promptEnd } : null
+    }
+    if (bytes[i] !== 0x2c) return null
+    i = skipWs(bytes, i + 1)
+  }
+}
+
+function bodyBytes(body: unknown): Buffer | null {
+  if (Buffer.isBuffer(body)) return body
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  if (body instanceof ArrayBuffer) return Buffer.from(body)
+  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  return null
+}
+
+function inspectModelBody(body: unknown): { steps: number; stepName(sender: string): string } {
+  const bytes = bodyBytes(body)
+  const scanned = bytes ? scanCompactPrompt(bytes) : null
+  if (bytes && scanned) {
+    return {
+      steps: scanned.steps,
+      stepName: (sender) => `${sender}:${createHash('sha256').update(bytes.subarray(scanned.promptStart, scanned.promptEnd)).digest('base64url').slice(0, 22)}`,
+    }
+  }
+  const parsed = requestJson(body)
+  return {
+    steps: turnModelStep(parsed),
+    stepName: (sender) => modelStepName(sender, parsed),
+  }
 }
 
 // Model requests of this conversation so far: the assistant messages after the
@@ -109,14 +365,14 @@ function chatFetch(
     const url = new URL(input instanceof Request ? input.url : String(input))
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
     const modelRequest = method === 'POST' && url.pathname.endsWith('/language-model')
-    const body = modelRequest ? requestJson(init?.body) : null
+    const inspected = modelRequest ? inspectModelBody(init?.body) : null
     const limited = () => {
       log(id ?? 'unknown', 'turn:step-limit', { steps: MAX_TURN_MODEL_STEPS, sender: sender === 'parent' ? 'parent' : 'subagent' })
       return jsonError(400, STEP_LIMIT)
     }
     // A conversation that already shows the limit stops at once, with no stored state;
     // the turn's shared budget below also counts its subagents and survives a crash.
-    if (modelRequest && turnModelStep(body) > MAX_TURN_MODEL_STEPS) return limited()
+    if (inspected && inspected.steps > MAX_TURN_MODEL_STEPS) return limited()
     const gateway: ChatGateway = (id && chatGateways.get(id)) || { gatewaySession: null, rateLimitStreak: 0, lastGatewayError: null }
     let observer: DesignDraftObserver | undefined
     if (id) {
@@ -126,7 +382,7 @@ function chatFetch(
       const [funding, draft, steps] = await Promise.all([
         readExecutionFunding(id, turn),
         turn && modelRequest ? storedDraftObserver(id, turn).catch(() => undefined) : undefined,
-        turn && modelRequest ? turnBudget().reserve(id, turn, modelStepName(sender, body)) : 0,
+        turn && inspected ? turnBudget().reserve(id, turn, inspected.stepName(sender)) : 0,
       ])
       if (steps > MAX_TURN_MODEL_STEPS) return limited()
       // The request fails below with "sign in again"; the log says why, with

@@ -335,3 +335,45 @@ test('a turn\'s subagents spend its 64 model requests with it, and a retried req
   assert.equal((await parent.json()).error.message, STEP_LIMIT)
   assert.equal(network.mock.callCount(), 40 + 3 + 24, 'nothing past the limit reaches the network')
 })
+
+test('chatFetch scans compact prompt buffers without JSON.parse/JSON.stringify and matches modelStepName', async (t) => {
+  stored.set('chat-a', credential('token-a'))
+  t.after(() => turnSteps.clear())
+  agentOptions.hooks?.onEvent({ type: 'journal.restore', sessionId: 'wrun_a', data: { resumable: true, openTurnId: 'm901' } })
+  t.mock.method(globalThis, 'fetch', async () => new Response('{}', { headers: { 'content-type': 'application/json' } }))
+  const prompt = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: [{ type: 'text', text: 'hi "quoted" \\ slash café' }, { type: 'image', data: 'QUFB'.repeat(1000) }] },
+    { role: 'assistant', content: [{ role: 'user', text: 'nested role ignored' }] },
+    { role: 'tool', content: [{ type: 'text', text: 'ok' }] },
+  ]
+  const raw = Buffer.from(JSON.stringify({ model: 'x', prompt, temperature: 0.5, flag: true, none: null, empty: {} }))
+  const parseSpy = t.mock.method(JSON, 'parse')
+  const stringifySpy = t.mock.method(JSON, 'stringify')
+  const res = await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body: raw })
+  assert.equal(res.status, 200)
+  assert.equal(parseSpy.mock.callCount(), 0)
+  assert.equal(stringifySpy.mock.callCount(), 0)
+  parseSpy.mock.restore()
+  stringifySpy.mock.restore()
+  assert.deepEqual([...turnSteps.get('chat-a:901')], [modelStepName('parent', { prompt })])
+  // Pretty-printed JSON and sliced Uint8Array views resolve to the exact same step name.
+  const pretty = JSON.stringify({ prompt, temperature: 0.5 }, null, 2)
+  assert.equal((await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body: pretty })).status, 200)
+  const padded = Buffer.concat([Buffer.from('XXXX'), raw, Buffer.from('YYYY')])
+  const slice = new Uint8Array(padded.buffer, padded.byteOffset + 4, raw.byteLength)
+  assert.equal((await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body: slice })).status, 200)
+  assert.equal(turnSteps.get('chat-a:901').size, 1)
+  // Trailing garbage falls back to JSON.parse failure and records an unread step.
+  const bad = Buffer.from('{"prompt":[] garbage}')
+  assert.equal((await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body: bad })).status, 200)
+  assert.equal(turnSteps.get('chat-a:901').size, 2)
+  assert.ok([...turnSteps.get('chat-a:901')].some((name) => name.startsWith('parent:unread:')))
+  // Escaped keys and duplicate prompt keys fall back to canonical JSON.parse + modelStepName.
+  const escaped = Buffer.from('{"\\u0070rompt":[{"role":"user"}]}')
+  const dup = Buffer.from('{"prompt":[],"prompt":[{"role":"user"}]}')
+  assert.equal((await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body: escaped })).status, 200)
+  assert.equal((await agentFetch(MODEL_URL, { method: 'POST', headers: { 'x-session-id': 'wrun_a' }, body: dup })).status, 200)
+  assert.equal(turnSteps.get('chat-a:901').size, 3)
+  assert.ok(turnSteps.get('chat-a:901').has(modelStepName('parent', { prompt: [{ role: 'user' }] })))
+})
