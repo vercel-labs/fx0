@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { unsealData } from 'iron-session'
 import { NextRequest } from 'next/server.js'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { SIGN_OUT_PENDING_COOKIE } from './session-cookies.ts'
@@ -11,12 +12,25 @@ import { forwardSessionCookie, grantCookieName, GRANT_COOKIE_PREFIX, isLoginId, 
 // @ts-expect-error Node strip-types tests require the source extension.
 import { logTag } from './auth-crypto.ts'
 // @ts-expect-error Node strip-types tests require the source extension.
-import { getGrantFromRequest, getSessionFromRequest, isAuthenticatedSession, sealSessionCookie, type SessionCookie, type SessionData } from './secure-session.ts'
+import { getGrantFromRequest, getSessionOptions, isAuthenticatedSession, sealSessionCookie, TEAM_COOKIE_NAME, type SessionCookie, type SessionData } from './secure-session.ts'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { loginRevoked } from './turn-credential.ts'
 
 type SessionHandler = (request: Request, session: Partial<SessionData>) => Response | Promise<Response>
 type RenewalStatus = Awaited<ReturnType<typeof renewSessionCredential>>['status']
+export interface RequestSessionOptions { skipRefresh?: boolean }
+interface TeamChoice { loginId: string; teamId: string; teamSlug: string }
+
+async function applyTeamChoice(request: NextRequest, session: Partial<SessionData>): Promise<Partial<SessionData>> {
+  if (!isAuthenticatedSession(session)) return {}
+  const sealedChoice = request.cookies.get(TEAM_COOKIE_NAME)?.value
+  if (!sealedChoice) return { ...session }
+  const { password, ttl } = getSessionOptions()
+  const choice = await unsealData<Partial<TeamChoice>>(sealedChoice, { password, ttl }).catch(() => ({} as Partial<TeamChoice>))
+  return choice.loginId === session.loginId && choice.teamId?.startsWith('team_') && typeof choice.teamSlug === 'string'
+    ? { ...session, teamId: choice.teamId, teamSlug: choice.teamSlug }
+    : { ...session }
+}
 
 // Purpose headers are untrusted: log only known directives, never arbitrary values.
 function requestPurpose(value: string | null): string | null {
@@ -53,7 +67,7 @@ function selectedCookieDetails(headers: Headers, selectedName: string | undefine
 
 // Renewal belongs to the API request that consumes the credential. Pages only
 // read identity, and login/logout own selector changes.
-export function withRequestSession(body: SessionHandler) {
+export function withRequestSession(body: SessionHandler, { skipRefresh = false }: RequestSessionOptions = {}) {
   return async (request: Request): Promise<Response> => {
     const cookies: SessionCookie[] = []
     const requestId = randomUUID()
@@ -101,15 +115,19 @@ export function withRequestSession(body: SessionHandler) {
       stage = 'revocation'
       // A signed-out login's grant is no session, even replayed from a copy: the
       // request runs signed out, its grant cookie is cleared, and it never refreshes.
+      let activeGrant: Partial<SessionData> = grant
       const revoked = isAuthenticatedSession(grant) && await loginRevoked(grant.loginId)
       if (revoked) {
         cookies.push(await sealSessionCookie(null, grant.loginId))
+        activeGrant = {}
         selectedRt = null
         outcome = 'revoked'
       }
       let expiresAt = grant.expiresAt ?? 0
       let renewalStatus: RenewalStatus | undefined
-      if (!revoked && isAuthenticatedSession(grant) && (needsTokenRefresh(grant) || grant.credentialPublication)) {
+      const now = Date.now()
+      const shouldRefresh = needsTokenRefresh(grant, now) && (!skipRefresh || expiresAt <= now)
+      if (!revoked && isAuthenticatedSession(grant) && (shouldRefresh || grant.credentialPublication)) {
         stage = 'renewal'
         const result = await renewSessionCredential(grant, requestId)
         outcome = result.status
@@ -117,12 +135,14 @@ export function withRequestSession(body: SessionHandler) {
         stage = 'cookie-seal'
         let sealed: SessionCookie | undefined
         if (result.status === 'terminal') {
+          activeGrant = {}
           selectedRt = null
           sealed = await sealSessionCookie(null, grant.loginId)
         } else if (result.status === 'ok' || result.status === 'unavailable') {
           selectedRt = result.session.refreshToken ? logTag('refresh', result.session.refreshToken) : null
           expiresAt = result.session.expiresAt
           sealed = await sealSessionCookie(result.session)
+          if (result.status === 'ok') activeGrant = result.session
           preparedRt = selectedRt
           preparedValue = sealed.value
         }
@@ -144,19 +164,19 @@ export function withRequestSession(body: SessionHandler) {
         })
       } else {
         let forwarded = request
-        let sessionRequest = incoming
         if (cookies.length) {
           let headers = new Headers(incoming.headers)
           for (const cookie of cookies) headers = forwardSessionCookie(headers, cookie.cookieName, cookie.value || null)
           // Next wraps route requests in a Proxy, which native Request cannot
           // clone. Rebuild from the URL; NextRequest handles streaming duplex.
-          sessionRequest = new NextRequest(request.url, {
+          forwarded = new NextRequest(request.url, {
             method: request.method, headers, body: request.body, signal: request.signal,
           })
-          forwarded = sessionRequest
         }
         stage = 'handler-session'
-        const current = await getSessionFromRequest(sessionRequest)
+        // Reuse the verified (or just-sealed) grant instead of unsealing the same
+        // grant cookie twice; forwardSessionCookie never alters TEAM_COOKIE_NAME.
+        const current = await applyTeamChoice(incoming, activeGrant)
         selectedRt = current.refreshToken ? logTag('refresh', current.refreshToken) : null
         stage = 'handler'
         handlerDispatched = true

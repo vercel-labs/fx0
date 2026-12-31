@@ -143,10 +143,14 @@ export const POST = withPromptRoute(async (request, context) => {
     throw error
   }
   // Release the reservation when admission was rejected before libfx accepted the
-  // turn. Once accepted, keep the slot even if confirmation fails.
+  // turn. Once accepted, the slot is already incremented with no TTL and its token
+  // never leaves this handler, so confirm outside the acknowledgement path.
   if (reservation) {
     if (submitted.rejected) await trialStore().release(reservation).catch(() => console.error('[fx0] free prompt release failed'))
-    else await trialStore().commit(reservation).catch(() => console.error('[fx0] free prompt confirmation failed'))
+    else {
+      const confirmation = trialStore().commit(reservation).catch(() => console.error('[fx0] free prompt confirmation failed'))
+      after(() => confirmation)
+    }
   }
   const { id, seq } = submitted
   const { host, id: sessionId, created } = activated

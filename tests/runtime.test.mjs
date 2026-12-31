@@ -31,6 +31,9 @@ export const assertGenerationCredential = (host) => {
 }
 export const gatewayFetch = () => async () => Response.json({})`)
 registerHooks({ resolve(specifier, context, next) {
+  if (specifier === '@vercel/blob' && context.parentURL?.endsWith('/lib/design-assets.ts')) {
+    return { url: dataUrl('globalThis.__fx0Runtime.blobLoaded = true; export async function list() { globalThis.__fx0Runtime.blobLists = (globalThis.__fx0Runtime.blobLists ?? 0) + 1; return { blobs: [], hasMore: false } } export async function del() {} export async function get() { return null } export async function put() { return { pathname: "" } }'), shortCircuit: true }
+  }
   if (context.parentURL?.includes('/lib/') && !context.parentURL.includes('/node_modules/')) {
     const fake = { libfx: libfxUrl, './journal': journalUrl, './turn-credential': credentialUrl, './history': historyUrl, './gateway-session': gatewayUrl }[specifier]
     if (fake) return { url: fake, shortCircuit: true }
@@ -591,6 +594,18 @@ test('deletion refuses a chat with a running turn and otherwise drops its record
   assert.equal(finish[2], 'wrun_2')
   assert.deepEqual(f.calls.find((call) => call[0] === 'dropCredential'), ['dropCredential', 'delete-chat'])
   assert.equal(registry().has('delete-chat'), false)
+})
+
+test('deletion skips @vercel/blob listing when a chat has no stored images, and lists when it does', async (t) => {
+  const f = fixture(t)
+  f.journal.readDesignAssets = async () => new Map()
+  assert.equal(await runtime.deleteDesignSession(boundHost('no-assets')), true)
+  assert.equal(f.blobLists ?? 0, 0)
+
+  const fWith = fixture(t)
+  fWith.journal.readDesignAssets = async () => new Map([['handle-1', { mimeType: 'image/png', bytes: 12 }]])
+  assert.equal(await runtime.deleteDesignSession(boundHost('has-assets')), true)
+  assert.equal(fWith.blobLists, 1)
 })
 
 test('a renewed token reaches the stored credential only from the same login and team', async (t) => {

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { unsealData } from 'iron-session'
 import { NextResponse, type NextRequest } from 'next/server'
-import { AuthError, upsertAccount } from '@/lib/accounts'
+import { AuthError, claimGuestSessions, upsertAccount } from '@/lib/accounts'
 import { getGrantedTeam, publicUser, type TeamProbe } from '@/lib/auth'
 import { logTag } from '@/lib/auth-crypto'
 import { getSessionOptions, sealSessionCookie, selectorCookie, type SessionData } from '@/lib/secure-session'
@@ -17,6 +17,7 @@ export async function GET(request: NextRequest) {
   let response: NextResponse
   let origin: string | undefined
   let consentRetry = false
+  let clearGuest = false
   const sessionCookies: string[] = []
   try {
     origin = requestOrigin(request)
@@ -60,6 +61,23 @@ export async function GET(request: NextRequest) {
       accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt, isLoggedIn: true }
     // Parent-owned account persistence receives identity only, never credentials.
     await upsertAccount(publicUser(session))
+    // Claim same-origin guest chats now so the redirect clears fx0_guest instead of
+    // repeating UPDATEs on SSR and parallel first API calls. On failure, leave
+    // fx0_guest intact so app/page.tsx and withChatRoute retry.
+    const rawGuest = request.nextUrl.origin === origin ? request.cookies.get('fx0_guest')?.value : undefined
+    if (rawGuest) {
+      try {
+        const { readGuestSession } = await import('@/lib/trial')
+        const guest = await readGuestSession(rawGuest)
+        if (guest) {
+          const { forgetGuestOwner } = await import('@/lib/route-auth')
+          forgetGuestOwner(guest.userId)
+          await claimGuestSessions(guest.userId, session.userId)
+          forgetGuestOwner(guest.userId)
+        }
+        clearGuest = true
+      } catch { /* Keep fx0_guest so SSR/chat routes retry claiming. */ }
+    }
     const cookie = await sealSessionCookie(session)
     response = NextResponse.redirect(new URL('/', origin))
     // Clearing the prior cookie is best effort; never revoke an ongoing grant.
@@ -83,6 +101,7 @@ export async function GET(request: NextRequest) {
   }
   // All exits, including provider denial, malformed state, and config errors.
   response.cookies.set(FLOW_COOKIE_NAME, '', { ...FLOW_COOKIE_OPTIONS, maxAge: 0 })
+  if (clearGuest) response.cookies.set('fx0_guest', '', { ...getSessionOptions().cookieOptions, maxAge: 0 })
   for (const cookie of sessionCookies) response.headers.append('set-cookie', cookie)
   response.headers.set('Cache-Control', 'no-store')
   return response

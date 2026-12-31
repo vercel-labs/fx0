@@ -231,7 +231,7 @@ export async function POST(request: Request): Promise<Response> {
   } else {
     response = await withSessionRoute((req, { id }) =>
       handleCapture(req, id, params, arrivedAt, started, metrics),
-    )(request)
+    { skipRefresh: true })(request)
   }
   // Emit instance/timing diagnostics only on authenticated 2xx responses so unauthenticated
   // or rejected probes cannot use them as a warmth or timing oracle.

@@ -148,6 +148,7 @@ test('logout waits for one durable revocation write, then returns before cleanup
   assert.equal(state.cancellations.length, 0)
   assert.equal(response.headers.get('clear-site-data'), null, 'Clear-Site-Data stalls Chrome for seconds; previews revalidate instead')
   assert.ok(response.headers.getSetCookie().some((cookie) => cookie.startsWith(`${secure.grantCookieName(laptop.loginId)}=`) && cookie.includes('Max-Age=0')))
+  assert.ok(response.headers.getSetCookie().some((cookie) => cookie.startsWith(`${secure.TEAM_COOKIE_NAME}=`) && cookie.includes('Max-Age=0') && cookie.includes('Path=/')))
   await state.after[0]()
   assert.deepEqual(state.cancellations, [[laptop.userId, laptop.loginId]])
   assert.equal(state.values.has('signout-test:credential:laptop-chat'), false)

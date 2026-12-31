@@ -59,4 +59,4 @@ export const GET = withSessionRoute(async (request, { id: sessionId, user }) => 
       'x-content-type-options': 'nosniff',
     },
   })
-})
+}, { skipRefresh: true })
