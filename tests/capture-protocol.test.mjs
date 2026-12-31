@@ -533,7 +533,7 @@ test('DesignCapture enforces accessAllowed, URL matching, shell-ready idempotenc
 
   // accessAllowed flipping true -> false with request=null still clears warm iframeSrc and refs.
   const warm = mount({ request: null, warmTarget: { sessionId: 'sess-1', revision: 1 }, accessAllowed: true, onDone: () => {} })
-  assert.equal(warm.states[0], '/api/artifact-frame?session=sess-1&v=1')
+  assert.equal(warm.states[0], '/api/capture-shell')
   const hiddenTree = warm.render({ request: null, warmTarget: { sessionId: 'sess-1', revision: 1 }, accessAllowed: false, onDone: () => {} })
   assert.equal(hiddenTree, null)
   assert.equal(warm.states[0], '')

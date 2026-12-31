@@ -648,7 +648,9 @@ export async function releaseSessionCleanup(sessionId: string, token: string): P
 
 // Caller supplies IDs already selected by account ownership. Batch metadata,
 // activity and nonempty-chat checks instead of sending two requests per chat.
-export async function readSessionSummaries(ids: string[]): Promise<SessionInfo[]> {
+export async function readSessionSummaries(ids: string[], options?: { skipEmptyCheck?: boolean }): Promise<SessionInfo[]> {
+  const skipEmptyCheck = options?.skipEmptyCheck === true
+  const stride = skipEmptyCheck ? 2 : 3
   const sessions: SessionInfo[] = []
   for (let offset = 0; offset < ids.length; offset += 200) {
     const batch = ids.slice(offset, offset + 200)
@@ -656,17 +658,18 @@ export async function readSessionSummaries(ids: string[]): Promise<SessionInfo[]
     for (const id of batch) {
       pipeline.hmget(key(id, 'state'), 'id', 'createdAt', 'lastActivity', 'title', 'trialChat', 'preferredModel', 'preferredEffort', 'preferredFast', 'artifactRevision')
       pipeline.exists(key(id, 'active'))
-      pipeline.get(key(id, 'message-seq'))
+      if (!skipEmptyCheck) pipeline.get(key(id, 'message-seq'))
     }
     const values = await pipeline.exec()
     for (let index = 0; index < batch.length; index++) {
-      if (Number(values[index * 3 + 2] ?? 0) < 1) continue
-      const fields = values[index * 3] as Record<string, unknown> | null
+      const base = index * stride
+      if (!skipEmptyCheck && Number(values[base + 2] ?? 0) < 1) continue
+      const fields = values[base] as Record<string, unknown> | null
       const state = parseStoredSession(batch[index], fields)
       if (!state) continue
       const { artifactRevision } = sessionView(fields)
       sessions.push({ id: state.id, title: state.title, createdAt: state.createdAt,
-        lastActivity: state.lastActivity, busy: Number(values[index * 3 + 1] ?? 0) > 0,
+        lastActivity: state.lastActivity, busy: Number(values[base + 1] ?? 0) > 0,
         ...(state.trialChat ? { trialChat: true as const } : {}),
         generation: { model: state.preferredModel ?? '', effort: state.preferredEffort ?? '', fast: state.preferredFast ?? false },
         ...(Number.isSafeInteger(artifactRevision) && artifactRevision > 0 ? { artifactRevision } : {}) })

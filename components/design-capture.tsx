@@ -310,7 +310,7 @@ export default function DesignCapture({
     if (sessionId && revision != null) {
       return getPreviewFrame?.(sessionId, revision) ? CAPTURE_SHELL_URL : artifactFrameUrl(sessionId, revision)
     }
-    return warmTarget ? artifactFrameUrl(warmTarget.sessionId, warmTarget.revision) : ''
+    return warmTarget ? CAPTURE_SHELL_URL : ''
   })
   const iframeSrcRef = useRef(iframeSrc)
   iframeSrcRef.current = iframeSrc

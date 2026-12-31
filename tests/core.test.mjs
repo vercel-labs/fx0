@@ -148,6 +148,10 @@ test('publish_design supports opt-in inline capture without failing the publish 
     await failing.execute({ html: SAFE_DESIGN, capture: true }, { signal: new AbortController().signal, executionId: 'call_2' }),
     { ok: true, revision: 5, changed: true, screenshotError: 'the fx0 tab is hidden' },
   )
+  const implied = await pub.execute({ html: SAFE_DESIGN, capture_width: 1440 }, { signal: new AbortController().signal, executionId: 'call_3' })
+  assert.equal(implied.type, 'libfx.tool-result')
+  const disabled = await pub.execute({ html: SAFE_DESIGN, capture: false, capture_width: 1440 }, { signal: new AbortController().signal, executionId: 'call_4' })
+  assert.deepEqual(disabled, { ok: true, revision: 4, changed: true, next: VERIFY_REMINDER })
 })
 
 test('design mode exposes only design and common host tools', async () => {
