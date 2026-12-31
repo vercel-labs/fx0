@@ -290,7 +290,7 @@ test('capture-shell route sets COOP, s-maxage, hashes CSP+Permissions-Policy int
   const root = new URL('../', import.meta.url)
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      if (specifier.startsWith('.') && context.parentURL?.startsWith(root.href)) {
+      if (specifier.startsWith('.') && context.parentURL?.startsWith(root.href) && !context.parentURL.includes('/node_modules/')) {
         const resolved = new URL(specifier, context.parentURL)
         if (!/\.[cm]?[jt]sx?$/.test(resolved.pathname)) {
           return { url: `${resolved.href}.ts`, shortCircuit: true }
@@ -350,7 +350,7 @@ async function loadDesignCapture(t, fetchImpl) {
       if (specifier === './auth-ui' && context.parentURL?.includes('design-capture.tsx')) {
         return { url: 'capture-test:auth-ui', shortCircuit: true }
       }
-      if (specifier.startsWith('.') && context.parentURL?.startsWith(root.href)) {
+      if (specifier.startsWith('.') && context.parentURL?.startsWith(root.href) && !context.parentURL.includes('/node_modules/')) {
         const resolved = new URL(specifier, context.parentURL)
         if (!/\.[cm]?[jt]sx?$/.test(resolved.pathname)) {
           return { url: `${resolved.href}.ts`, shortCircuit: true }
