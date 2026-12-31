@@ -280,31 +280,46 @@ test('GET /coding-agent/v1/models caches 200 OK JSON for 5 minutes with independ
   t.mock.method(Date, 'now', () => now)
   let calls = 0
   let nextResponse = () => Response.json({ data: [{ id: 'anthropic/claude-opus-5.5' }] })
-  const fetchFirst = gatewayFetch({ gatewaySession: null }, async () => { calls++; return nextResponse() })
-  const fetchSecond = gatewayFetch({ gatewaySession: null }, async () => { calls++; return nextResponse() })
+  const sharedFetcher = async () => { calls++; return nextResponse() }
+  const fetchFirst = gatewayFetch({ gatewaySession: null }, sharedFetcher)
+  const fetchSecond = gatewayFetch({ gatewaySession: null }, sharedFetcher)
 
-  // Non-200, non-JSON, malformed JSON, and query-stringed responses are never cached.
+  // Non-200, non-JSON, malformed JSON, empty/invalid catalog shapes, oversized bodies, and query-stringed responses are never cached.
   nextResponse = () => Response.json({ error: 'down' }, { status: 503 })
   assert.equal((await fetchFirst(url)).status, 503)
   nextResponse = () => new Response('<html>bad</html>', { status: 200, headers: { 'content-type': 'text/html' } })
   assert.equal((await fetchFirst(url)).status, 200)
   nextResponse = () => new Response('{not-json', { status: 200, headers: { 'content-type': 'application/json' } })
   assert.equal((await fetchFirst(url)).status, 200)
-  assert.equal(calls, 3)
+  nextResponse = () => Response.json({ data: [] })
+  assert.equal((await fetchFirst(url)).status, 200)
+  nextResponse = () => Response.json({ error: 'ok-but-invalid' })
+  assert.equal((await fetchFirst(url)).status, 200)
+  nextResponse = () => new Response(JSON.stringify({ data: [{ id: 'x', pad: 'a'.repeat(4 * 1024 * 1024 + 16) }] }), {
+    status: 200, headers: { 'content-type': 'application/json' },
+  })
+  assert.equal((await fetchFirst(url)).status, 502)
+  assert.equal(calls, 6)
 
-  // First valid 200 JSON populates the cache; a separate transport reads a fresh copy without fetching.
+  // First valid 200 JSON populates the cache; a separate transport using the same fetcher reads a fresh copy without fetching.
   nextResponse = () => new Response(JSON.stringify({ data: [{ id: 'model-v1' }] }), {
     status: 200, headers: { 'content-type': 'application/json; charset=utf-8' },
   })
   const first = await fetchFirst(url)
   const second = await fetchSecond(url)
-  assert.equal(calls, 4)
+  assert.equal(calls, 7)
   assert.deepEqual(await first.json(), { data: [{ id: 'model-v1' }] })
   assert.deepEqual(await second.json(), { data: [{ id: 'model-v1' }] })
 
+  // A distinct fetcher instance has its own cache slot (cannot read or poison another fetcher's entry).
+  let otherCalls = 0
+  const fetchOther = gatewayFetch({ gatewaySession: null }, async () => { otherCalls++; return Response.json({ data: [{ id: 'other' }] }) })
+  assert.deepEqual(await (await fetchOther(url)).json(), { data: [{ id: 'other' }] })
+  assert.equal(otherCalls, 1)
+
   // Query strings bypass the single-entry cache.
   await fetchFirst(`${url}?refresh=1`)
-  assert.equal(calls, 5)
+  assert.equal(calls, 8)
 
   // Aborted signals are honored on cache hits.
   await assert.rejects(fetchSecond(url, { signal: AbortSignal.abort(new Error('stopped')) }), /stopped/)
@@ -313,6 +328,6 @@ test('GET /coding-agent/v1/models caches 200 OK JSON for 5 minutes with independ
   now += 5 * 60_000
   nextResponse = () => Response.json({ data: [{ id: 'model-v2' }] })
   assert.deepEqual(await (await fetchSecond(url)).json(), { data: [{ id: 'model-v2' }] })
-  assert.equal(calls, 6)
+  assert.equal(calls, 9)
 })
 

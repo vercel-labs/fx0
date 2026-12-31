@@ -56,13 +56,47 @@ export function assertGenerationCredential(host: SessionState): void {
 const PUBLIC_METADATA = ['/v1/models', '/coding-agent/v1/models']
 const MODEL_CATALOG_PATH = '/coding-agent/v1/models'
 const MODEL_CATALOG_TTL_MS = 5 * 60_000
-// Single-entry in-memory cache for the public Gateway catalog (same response for
+const MODEL_CATALOG_MAX_BYTES = 4 * 1024 * 1024
+const MODEL_CATALOG_TIMEOUT_MS = 15_000
+type CatalogEntry = { url: string; at: number; body: string; contentType: string }
+// Per-fetcher in-memory cache for the public Gateway catalog (same response for
 // every caller; origin is pinned above and no auth headers are sent). Mirrors
 // app/api/models/route.ts's 5-minute TTL so new engines skip repeated fetches.
-let modelCatalogCache: { url: string; at: number; body: string; contentType: string } | null = null
+let modelCatalogCaches = new WeakMap<typeof fetch, CatalogEntry>()
 
 export function clearModelCatalogCache(): void {
-  modelCatalogCache = null
+  modelCatalogCaches = new WeakMap()
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {})
+    return null
+  }
+  const reader = response.body?.getReader()
+  if (!reader) {
+    const text = await response.text()
+    return Buffer.byteLength(text) <= maxBytes ? text : null
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
 }
 
 export interface GatewayError { status: number; type: string | null; code: string | null; message: string | null }
@@ -217,17 +251,23 @@ function transport(
     if (method === 'GET' && PUBLIC_METADATA.some((path) => url.pathname === path || url.pathname.startsWith(`${path}/`))) {
       const cacheable = url.pathname === MODEL_CATALOG_PATH && !url.search
       const key = `${url.origin}${url.pathname}`
-      if (cacheable && modelCatalogCache && modelCatalogCache.url === key && Date.now() - modelCatalogCache.at < MODEL_CATALOG_TTL_MS) {
+      const cached = cacheable ? modelCatalogCaches.get(fetcher) : undefined
+      if (cached && cached.url === key && Date.now() - cached.at < MODEL_CATALOG_TTL_MS) {
         init?.signal?.throwIfAborted()
-        return new Response(modelCatalogCache.body, { status: 200, headers: { 'content-type': modelCatalogCache.contentType } })
+        return new Response(cached.body, { status: 200, headers: { 'content-type': cached.contentType } })
       }
-      const response = await fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal: init?.signal })
+      const timeout = AbortSignal.timeout(MODEL_CATALOG_TIMEOUT_MS)
+      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
+      const response = await fetcher(url, { method: 'GET', cache: 'no-store', redirect: 'error', signal })
       const contentType = response.headers.get('content-type') ?? ''
-      if (cacheable && response.status === 200 && contentType.split(';', 1)[0].trim().toLowerCase() === 'application/json') {
-        const body = await response.text()
+      if (cacheable && response.status === 200 && !response.redirected && response.type !== 'opaqueredirect' && contentType.split(';', 1)[0].trim().toLowerCase() === 'application/json') {
+        const body = await readBoundedText(response, MODEL_CATALOG_MAX_BYTES)
+        if (body == null) return new Response(null, { status: 502 })
         try {
-          JSON.parse(body)
-          modelCatalogCache = { url: key, at: Date.now(), body, contentType }
+          const parsed = JSON.parse(body) as { data?: unknown } | null
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.data) && parsed.data.length > 0) {
+            modelCatalogCaches.set(fetcher, { url: key, at: Date.now(), body, contentType })
+          }
         } catch {
           // Leave malformed bodies uncached and return them to the caller as-is.
         }

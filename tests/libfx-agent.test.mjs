@@ -87,6 +87,7 @@ test('subagents require the native backend and inherit the parent tool idempoten
   assert.deepEqual(flags(subagentOptions.tools).read_design, { idempotent: true, writes: false })
   assert.deepEqual(flags(subagentOptions.tools).screenshot_design, { idempotent: true, writes: false })
   assert.deepEqual(flags(subagentOptions.tools).edit_design, { idempotent: false, writes: true })
+  assert.deepEqual(flags(subagentOptions.tools).ask_user_question, { idempotent: false, writes: true })
 })
 
 test('a recovered sponsored chat uses its recorded trial funding instead of requiring a customer card', async (t) => {

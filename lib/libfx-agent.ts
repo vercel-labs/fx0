@@ -163,7 +163,7 @@ async function chatOfRequest(sessionId: string | null): Promise<string | null> {
 const IDEMPOTENT = new Set(['read_design', 'publish_design', 'screenshot_design', 'web_fetch', 'read_tool_result', 'capability_search'])
 // A tool that writes never runs beside another call. screenshot_design uses per-cid
 // keys in Redis and a FIFO queue in the tab, so it can run beside read tools.
-const WRITES = new Set(['publish_design', 'edit_design'])
+const WRITES = new Set(['publish_design', 'edit_design', 'ask_user_question'])
 
 function turnContext(ctx: FxToolContext): TurnContext {
   const context = ctx.context as Partial<TurnContext> | undefined
