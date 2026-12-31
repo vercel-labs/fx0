@@ -533,6 +533,21 @@ test('tool results resolve the matching call when same-name tools overlap', () =
       { callId: 2, content: 'second-result' },
     ],
   )
+
+  // Concurrent libfx tool calls carry string toolCallId without a numeric callId:
+  // finishing in FIFO order (or out of order) must pair each result with its own row.
+  let shots = []
+  shots = applyStreamItem(shots, { type: 'tool_start', name: 'screenshot_design', command: '{"width":1440}', toolCallId: 'tc_1440', at: 100 })
+  shots = applyStreamItem(shots, { type: 'tool_start', name: 'screenshot_design', command: '{"width":390}', toolCallId: 'tc_390', at: 101 })
+  shots = applyStreamItem(shots, { type: 'tool_end', name: 'screenshot_design', toolCallId: 'tc_1440', content: '1440-ok', previewWaitMs: 50, at: 500 })
+  shots = applyStreamItem(shots, { type: 'tool_end', name: 'screenshot_design', toolCallId: 'tc_390', content: '390-ok', previewWaitMs: 80, at: 600 })
+  assert.deepEqual(
+    shots.map((entry) => ({ command: entry.command, toolCallId: entry.toolCallId, content: entry.content, durationMs: entry.durationMs })),
+    [
+      { command: '{"width":1440}', toolCallId: 'tc_1440', content: '1440-ok', durationMs: 350 },
+      { command: '{"width":390}', toolCallId: 'tc_390', content: '390-ok', durationMs: 419 },
+    ],
+  )
 })
 
 test('out-of-order view responses and events cannot roll back the client view', () => {

@@ -312,13 +312,21 @@ export default function DesignCapture({
     let started = false
     let disposed = false
     let blurTimer: ReturnType<typeof setTimeout> | null = null
+    let replaceTimer: ReturnType<typeof setTimeout> | null = null
     let raf1 = 0
     let raf2 = 0
+    const clearReplaceTimer = () => {
+      if (replaceTimer) {
+        clearTimeout(replaceTimer)
+        replaceTimer = null
+      }
+    }
     const controller = new AbortController()
     const runCapture = (target: Window) => {
       if (started || disposed) return
       started = true
       clearTimeout(timer)
+      clearReplaceTimer()
       const askedAt = Date.now()
       void captureFrame(target, cid, activeRequest.full, controller.signal)
         .then((reply) => {
@@ -338,6 +346,7 @@ export default function DesignCapture({
       if (started || disposed) return
       started = true
       clearTimeout(timer)
+      clearReplaceTimer()
       latest.current.onDone(cid)
       void reportCaptureFailure(activeRequest, reason)
     }
@@ -370,14 +379,15 @@ export default function DesignCapture({
     window.addEventListener('message', onMessage)
     window.addEventListener('blur', onBlur)
     const targetUrl = artifactFrameUrl(sessionId, revision)
-    const navigateToTarget = () => {
+    const navigateToTarget = (forceReload = false) => {
       if (disposed || started) return
+      clearReplaceTimer()
       if (iframeSrcRef.current !== targetUrl) {
         paintedRef.current = null
         wrapperSessionRef.current = null
         iframeSrcRef.current = targetUrl
         setIframeSrc(targetUrl)
-      } else if (paintedRef.current && paintedRef.current.revision !== revision) {
+      } else if (forceReload || (paintedRef.current && paintedRef.current.revision !== revision)) {
         paintedRef.current = null
         wrapperSessionRef.current = null
         try { frame.current?.contentWindow?.location.reload() } catch { /* ignore */ }
@@ -411,6 +421,12 @@ export default function DesignCapture({
                 sourceHtml: snapshot.sourceHtml,
                 renderHtml: snapshot.renderHtml,
               }, window.location.origin)
+              // If a cached wrapper from before this deploy ignores fx0-preview-replace,
+              // fall back to navigation quickly instead of waiting the full CAPTURE_PAINT_MS.
+              replaceTimer = setTimeout(() => {
+                replaceTimer = null
+                navigateToTarget(true)
+              }, 500)
               return
             } catch { /* fall through to navigate */ }
           }
@@ -428,6 +444,7 @@ export default function DesignCapture({
       disposed = true
       controller.abort()
       clearTimeout(timer)
+      clearReplaceTimer()
       if (blurTimer) clearTimeout(blurTimer)
       if (raf1) cancelAnimationFrame(raf1)
       if (raf2) cancelAnimationFrame(raf2)

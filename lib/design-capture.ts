@@ -8,6 +8,9 @@ import { FAST_HTML_TO_IMAGE } from './vendor/fast-html-to-image.ts'
 // it cannot fetch anything the design names either: the photo shows what the screen shows.
 // The design's scripts share that realm and can tamper with their own photo; that only
 // misleads the model about its own work, and /api/capture still checks the bytes.
+// Note: preserveStylesheets stays off because raw-style.js replaces <canvas> with <img>,
+// breaking tag selectors like `canvas { position: absolute; inset: 0 }` and pushing content
+// off-screen. With __fx0RafPause, the standard pipeline already runs in ~20-25 ms.
 
 function captureHandler(readyToken: string): string {
   // Encodes at once: canvas.toBlob waits for an idle moment a busy page never has. WebP is
@@ -98,7 +101,6 @@ function captureHandler(readyToken: string): string {
         abortSignal: controller.signal,
         prefetch: false,
         disableIframeBridge: true,
-        preserveStylesheets: true,
         downscaleImages: true,
       };
       // A full page is the document from its top, as tall as its content (which can overflow
