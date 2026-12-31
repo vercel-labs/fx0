@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captureTrace, captureWidth } from '../lib/capture-protocol.ts'
+import { captureTrace, captureWidth, isCaptureMimeType } from '../lib/capture-protocol.ts'
 import { signCaptureToken, verifyCaptureToken } from '../lib/capture-token.ts'
 import { designCaptureScript, designCaptureStub } from '../lib/design-capture.ts'
 import { clearLocalSpeculativeCaptures, getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture, putLocalSpeculativeCapture } from '../lib/speculative-capture.ts'
@@ -34,6 +34,21 @@ test("a capture trace without the frame's timing counts the whole round trip as 
   assert.equal(trace.messagingMs, 30)
   assert.equal(trace.fontsMs, null)
   assert.equal(trace.path, 'hidden')
+})
+
+test('isCaptureMimeType allows only raster image types and captureTrace forwards bailout', () => {
+  assert.equal(isCaptureMimeType('image/webp'), true)
+  assert.equal(isCaptureMimeType('image/png'), true)
+  assert.equal(isCaptureMimeType('image/jpeg'), true)
+  assert.equal(isCaptureMimeType('text/html'), false)
+  assert.equal(isCaptureMimeType('image/svg+xml'), false)
+  assert.equal(isCaptureMimeType(''), false)
+  assert.equal(isCaptureMimeType(null), false)
+  const trace = captureTrace(
+    { totalMs: 100, setupMs: 1, emitMs: 1, emittedAt: 0, receivedAt: 100 },
+    { path: 'hidden', receivedAt: 10, sentAt: 60, previewWaitMs: 20, roundTripMs: 30, frame: { fontsMs: 0, libraryMs: 10, encodeMs: 5, bailout: 'running-animation' }, arrivedAt: 80, authMs: 2, readMs: 0, storingAt: 90 },
+  )
+  assert.equal(trace.bailout, 'running-animation')
 })
 
 test('capture capability tokens bind kind, session, scope and expiry with HMAC', (t) => {

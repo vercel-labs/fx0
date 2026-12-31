@@ -460,7 +460,7 @@ async function captureDesign(
   const { shot } = outcome
   log(host.id, 'capture:trace', { turn: turnId, outcome: 'shot', ...(shot.timing ? captureTrace(server, shot.timing) : { totalMs: Math.round(server.totalMs) }) })
   const previewWaitMs = shot.timing?.previewWaitMs ?? 0
-  if (previewWaitMs > 0 && toolCallId) void recordPreviewWait(host.id, toolCallId, previewWaitMs).catch(() => {})
+  if (previewWaitMs > 0 && toolCallId) await recordPreviewWait(host.id, toolCallId, previewWaitMs).catch(() => {})
   return { ...shot, revision }
 }
 

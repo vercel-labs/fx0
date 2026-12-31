@@ -3,7 +3,7 @@ import { after } from 'next/server'
 import { AuthError, validSessionId } from '../../../lib/accounts.ts'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { assertSameOrigin } from '../../../lib/auth-protocol.ts'
-import { CAPTURE_FAILURES, CAPTURE_TIMING_HEADER, MAX_CAPTURE_BYTES, MAX_CAPTURE_TILES, type CaptureFailure, type FrameTiming, type ShotTiming } from '../../../lib/capture-protocol'
+import { CAPTURE_BAILOUT, CAPTURE_FAILURES, CAPTURE_MIME_TYPES, CAPTURE_TIMING_HEADER, MAX_CAPTURE_BYTES, MAX_CAPTURE_TILES, type CaptureFailure, type FrameTiming, type ShotTiming } from '../../../lib/capture-protocol'
 // @ts-expect-error Node strip-types tests require the source extension.
 import { verifyCaptureToken } from '../../../lib/capture-token.ts'
 import { imageDimensions, sniffImageType } from '../../../lib/image-sniff'
@@ -18,7 +18,7 @@ import { invalidateLocalSpeculativeCapture, putLocalSpeculativeCapture } from '.
 export const maxDuration = 800
 
 const CAPTURE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-const CAPTURE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const CAPTURE_TYPES = CAPTURE_MIME_TYPES
 const MAX_SIDE = 16384
 
 type TabTiming = Pick<ShotTiming, 'path' | 'receivedAt' | 'sentAt' | 'previewWaitMs' | 'roundTripMs' | 'frame'>
@@ -48,8 +48,9 @@ function tabTiming(header: string | null): TabTiming | null {
     if (receivedAt === null || sentAt === null || previewWaitMs === null || roundTripMs === null) return null
     const frameParts = [value.frame?.fontsMs, value.frame?.libraryMs, value.frame?.encodeMs].map(number)
     const phases = framePhases(value.frame?.phases)
+    const bailout = typeof value.frame?.bailout === 'string' && CAPTURE_BAILOUT.test(value.frame.bailout) ? value.frame.bailout : undefined
     const frame: FrameTiming | null = frameParts.every((n) => n !== null)
-      ? { fontsMs: frameParts[0]!, libraryMs: frameParts[1]!, encodeMs: frameParts[2]!, ...(phases ? { phases } : {}) }
+      ? { fontsMs: frameParts[0]!, libraryMs: frameParts[1]!, encodeMs: frameParts[2]!, ...(phases ? { phases } : {}), ...(bailout ? { bailout } : {}) }
       : null
     return { path: value.path === 'hidden' ? 'hidden' : 'preview', receivedAt, sentAt, previewWaitMs, roundTripMs, frame }
   } catch {
@@ -77,9 +78,12 @@ async function parseUploadedImages(request: Request): Promise<
   if (bytes > MAX_CAPTURE_BYTES) return { ok: false, status: 413, error: 'capture too large', reason: 'too-large' }
   const images: { mimeType: string; data: string }[] = []
   for (const file of files) {
+    if (!CAPTURE_TYPES.has(file.type)) {
+      return { ok: false, status: 415, error: 'capture is not an image', reason: 'refused' }
+    }
     const raw = new Uint8Array(await file.arrayBuffer())
     const mimeType = sniffImageType(raw)
-    const dimensions = mimeType && CAPTURE_TYPES.has(mimeType) ? imageDimensions(raw, mimeType) : null
+    const dimensions = mimeType && mimeType === file.type && CAPTURE_TYPES.has(mimeType) ? imageDimensions(raw, mimeType) : null
     if (!mimeType || !dimensions || dimensions.width < 1 || dimensions.height < 1 || dimensions.width > MAX_SIDE || dimensions.height > MAX_SIDE) {
       return { ok: false, status: 415, error: 'capture is not an image', reason: 'refused' }
     }

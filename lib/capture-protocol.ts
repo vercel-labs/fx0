@@ -18,12 +18,20 @@ export const CAPTURE_REPLY = 'fx0-artifact-captured'
 /** The tab's part of a capture's trace, sent with the photo as JSON. */
 export const CAPTURE_TIMING_HEADER = 'x-fx0-capture-timing'
 
+/** Trusted raster MIME types accepted for design screenshots (never text/html or image/svg+xml). */
+export const CAPTURE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+export const isCaptureMimeType = (value: unknown): value is string =>
+  typeof value === 'string' && CAPTURE_MIME_TYPES.has(value)
+/** Sanitized pattern for fast-html-to-image fast-path bailout labels. */
+export const CAPTURE_BAILOUT = /^[a-z0-9-]{1,40}$/
+
 /** Where the frame's time went, on the frame's own clock. */
 export interface FrameTiming {
   fontsMs: number
   libraryMs: number
   encodeMs: number
   phases?: Record<string, number>
+  bailout?: string
 }
 
 /** Why a tab that acknowledged a capture sends no photo. */
@@ -134,6 +142,7 @@ export function captureTrace(server: ServerTiming, shot: ShotTiming) {
     libraryMs: frame ? ms(frame.libraryMs) : null,
     encodeMs: frame ? ms(frame.encodeMs) : null,
     ...(frame?.phases ? { phases: frame.phases } : {}),
+    ...(frame?.bailout ? { bailout: frame.bailout } : {}),
     uploadMs: ms(uploadMs),
     networkMs: ms(deliveryMs + uploadMs),
     authMs: ms(shot.authMs),

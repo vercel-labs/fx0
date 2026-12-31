@@ -545,17 +545,24 @@ export default function PreviewPane({
       if (capturingScope.current === scope) capturingScope.current = null
       resumeUpdates.current()
     }
+    let notified = false
+    const notifyDone = () => {
+      if (notified) return
+      notified = true
+      captureDone.current?.(request.cid, true)
+    }
     void captureFrame(frame.contentWindow, request.cid, request.full, controller.signal)
       .then((reply) => {
-        // Bytes are fixed now; a slow upload must not hold later preview updates.
+        // Bytes are fixed now; a slow upload must not hold later preview updates or queued captures.
         releaseCapture()
         if (controller.signal.aborted) return
+        notifyDone()
         if (currentScope.current !== scope) return reportCaptureFailure(request, 'capture-failed')
         return sendCapture(request, reply, { path: 'preview', askedAt })
       })
       .finally(() => {
         releaseCapture()
-        if (!controller.signal.aborted) captureDone.current?.(request.cid, true)
+        if (!controller.signal.aborted) notifyDone()
       })
   }, [capture?.cid, current, slots, front, source.sessionId, source.revision, viewing, accessAllowed]) // eslint-disable-line react-hooks/exhaustive-deps
   const published = front != null

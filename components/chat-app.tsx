@@ -42,6 +42,7 @@ import DesignCapture, {
   acknowledgeCapture,
   captureFrame,
   invalidateSpeculativeCapture,
+  loadCaptureRuntime,
   reportCaptureFailure,
   sendSpeculativeCapture,
   type CaptureRequest,
@@ -293,6 +294,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const captureRequest = captureQueue[0] ?? null
   const captureQueueRef = useRef<CaptureRequest[]>([])
   captureQueueRef.current = captureQueue
+  // Tracks the latest painted visible preview so DesignCapture can skip duplicate
+  // /api/artifact-frame fetches on custom widths, and offscreen captures know right
+  // away when a requested width differs from the visible pane.
+  const latestPreviewRef = useRef<{ sessionId: string; revision: number; frame: Window; width: number } | null>(null)
+  const [offscreenWarm, setOffscreenWarm] = useState<{ sessionId: string; revision: number } | null>(null)
   const seenCaptureCidsRef = useRef<Set<string>>(new Set())
   const captureAckTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
   const clearCaptureAckTimer = useCallback((cid: string) => {
@@ -376,7 +382,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       hidden.clear()
     }
   }, [cancelSpeculative, enqueueCapture])
-  const handlePreviewPainted = useCallback(({ sessionId, revision, frame }: { sessionId: string; revision: number; frame: Window; width: number }) => {
+  const handlePreviewPainted = useCallback(({ sessionId, revision, frame, width }: { sessionId: string; revision: number; frame: Window; width: number }) => {
+    latestPreviewRef.current = { sessionId, revision, frame, width }
     if (!turnLiveRef.current || document.visibilityState !== 'visible' || captureQueueRef.current.length > 0) return
     const key = `${sessionId}:${revision}`
     const token = specTokensRef.current.get(key)
@@ -402,6 +409,17 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         })
     }, CAPTURE_SPEC_DEBOUNCE_MS)
   }, [cancelSpeculative])
+  const getPreviewFrame = useCallback((targetSessionId: string, targetRevision: number) => {
+    const latest = latestPreviewRef.current
+    return latest && latest.sessionId === targetSessionId && latest.revision === targetRevision ? latest.frame : null
+  }, [])
+  useEffect(() => {
+    if (latestPreviewRef.current && latestPreviewRef.current.sessionId !== sessionId) latestPreviewRef.current = null
+    setOffscreenWarm((prev) => (prev && prev.sessionId === sessionId ? prev : null))
+  }, [sessionId])
+  useEffect(() => {
+    if (activeTurnId == null && !awaiting && captureQueue.length === 0) setOffscreenWarm(null)
+  }, [activeTurnId, awaiting, captureQueue.length])
   const handlePreviewInteracted = useCallback((sessionId: string, revision: number) => {
     const key = `${sessionId}:${revision}`
     specInteractedRef.current.add(key)
@@ -524,6 +542,12 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [previewChosen, setPreviewChosen] = useState(true)
   const [wide, setWide] = useState(true)
   const previewOpen = previewChosen || wide
+  const isOffscreenCapture = captureRequest != null && (captureRequest.offscreen || !previewOpen)
+  useEffect(() => {
+    if (isOffscreenCapture && captureRequest) {
+      setOffscreenWarm({ sessionId: captureRequest.sessionId, revision: captureRequest.revision })
+    }
+  }, [isOffscreenCapture, captureRequest?.sessionId, captureRequest?.revision]) // eslint-disable-line react-hooks/exhaustive-deps
   const [startedTurns, setStartedTurns] = useState<Set<number>>(initialState.startedTurns)
   const [streamStartSeq, setStreamStartSeq] = useState(initialState.lastSeq)
   const [switchingTo, setSwitchingTo] = useState<string | null>(null)
@@ -817,6 +841,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         setDesignDraft(next.draft)
         if (next.draft && lastDraftId.current !== next.draft.id) {
           lastDraftId.current = next.draft.id
+          void loadCaptureRuntime()
           if (wideViewport.current) setPreviewVisibility(true)
         }
         return
@@ -851,6 +876,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       }
 
       if (item.type === 'artifact' && item.artifactRevision != null) {
+        void loadCaptureRuntime()
         if (item.captureToken) {
           const specKey = `${sourceSessionId}:${item.artifactRevision}`
           specTokensRef.current.set(specKey, item.captureToken)
@@ -872,8 +898,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
           seen.add(item.cid)
           if (seen.size > 64) seen.delete(seen.values().next().value!)
           const cid = item.cid
+          void loadCaptureRuntime()
           const width = captureWidth(item.captureWidth)
           const { turnId, toolCallId } = item
+          const knownPreview = latestPreviewRef.current
+          const knownMismatch = !!(width && knownPreview && knownPreview.sessionId === sourceSessionId && knownPreview.width > 0 && Math.abs(knownPreview.width - width) > 1)
           const request: CaptureRequest = {
             onAccepted(images) {
               if (!privateAccess.current || !toolCallId || turnId == null) return
@@ -884,7 +913,9 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
             cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
             ...(item.captureToken ? { token: item.captureToken } : {}),
             ...(width ? { width } : {}),
+            ...(knownMismatch ? { offscreen: true } : {}),
           }
+          if (knownMismatch) setOffscreenWarm({ sessionId: sourceSessionId, revision: request.revision })
           if (document.visibilityState === 'visible') {
             enqueueCapture(request)
           } else {
@@ -2323,6 +2354,10 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 onInteracted={handlePreviewInteracted}
                 onCaptureDone={(cid, answered) => {
                   if (answered) clearCaptureAckTimer(cid)
+                  else {
+                    const current = captureQueueRef.current.find((entry) => entry.cid === cid)
+                    if (current) setOffscreenWarm({ sessionId: current.sessionId, revision: current.revision })
+                  }
                   setCaptureQueue((queue) => answered
                     ? queue.filter((entry) => entry.cid !== cid)
                     : queue.map((entry) => (entry.cid === cid ? { ...entry, offscreen: true } : entry)))
@@ -2331,9 +2366,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
             ))}
           </>
         )}
-        {captureRequest && (captureRequest.offscreen || !previewOpen) && (
+        {(captureRequest && (captureRequest.offscreen || !previewOpen) || (offscreenWarm && offscreenWarm.sessionId === sessionId)) && (
           <DesignCapture
-            request={captureRequest}
+            request={captureRequest && (captureRequest.offscreen || !previewOpen) ? captureRequest : null}
+            warmTarget={offscreenWarm}
+            getPreviewFrame={getPreviewFrame}
             accessAllowed={!authBlocked && signOutStatus == null}
             onDone={(cid) => {
               clearCaptureAckTimer(cid)

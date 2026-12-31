@@ -138,16 +138,19 @@ function captureHandler(readyToken: string): string {
       if (total(blobs) > maxBytes) return reply({ error: "too-large" });
       const covered = parts.reduce((sum, part) => sum + part.height, 0);
       const rawPhases = FastHtmlToImage.lastCaptureTimings;
-      let phases;
+      let phases, bailout;
       if (rawPhases && typeof rawPhases === "object") {
         phases = {};
         for (const [k, v] of Object.entries(rawPhases)) {
           if (typeof v === "number" && Number.isFinite(v) && v >= 0) phases[k] = v;
         }
+        if (typeof rawPhases.fastPathBailout === "string" && /^[a-z0-9-]{1,40}$/.test(rawPhases.fastPathBailout)) {
+          bailout = rawPhases.fastPathBailout;
+        }
       }
       reply({
         blobs, width: page.width, height: page.height, truncated: full && covered < pageHeight,
-        timing: { fontsMs: t1 - t0, libraryMs: t2 - t1, encodeMs: t3 - t2, ...(phases ? { phases } : {}) },
+        timing: { fontsMs: t1 - t0, libraryMs: t2 - t1, encodeMs: t3 - t2, ...(phases ? { phases } : {}), ...(bailout ? { bailout } : {}) },
       });
     } catch {
       reply({ error: "capture-failed" });
@@ -180,7 +183,7 @@ export const DESIGN_CAPTURE_RELAY = `addEventListener('message',event=>{
     frame.contentWindow?.postMessage({type:'capture',cid:data.cid,full:data.full===true,...(typeof data.runtime==='string'?{runtime:data.runtime}:{})},'*');
   }else if(event.source===frame.contentWindow&&data?.token===token&&data.type==='captured'&&typeof data.cid==='string'){
     holdUntil=0;
-    const blobs=Array.isArray(data.blobs)?data.blobs.filter(blob=>blob instanceof Blob):[];
+    const blobs=Array.isArray(data.blobs)?data.blobs.filter(blob=>blob instanceof Blob&&/^image\\/(jpeg|png|webp)$/.test(blob.type)):[];
     const error=typeof data.error==='string'?data.error:undefined;
     parent.postMessage({type:${JSON.stringify(CAPTURE_REPLY)},cid:data.cid,blobs,error,width:data.width,height:data.height,truncated:data.truncated===true,timing:data.timing},location.origin);
   }
