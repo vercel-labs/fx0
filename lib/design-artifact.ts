@@ -415,11 +415,12 @@ interface ParsedTags {
 const EMPTY_ATTRIBUTES: ReadonlyMap<string, string> = new Map()
 const EMPTY_VALUE_RANGES: ReadonlyMap<string, SourceRange> = new Map()
 const ATTRIBUTE_PATTERN = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/dg
-const CLOSE_SCRIPT = /<\/script/gi
-const CLOSE_STYLE = /<\/style/gi
+const CLOSE_SCRIPT = /<\/script(?=[\t\n\f\r />])/gi
+const CLOSE_STYLE = /<\/style(?=[\t\n\f\r />])/gi
 const PARSED_TAGS_CACHE_MAX = 2
 const PARSED_TAGS_CACHE_MAX_TAGS = 4096
 const parsedTagsCache = new Map<string, ParsedTags>()
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
 
 const PROHIBITED_TAGS = new Map([
   ['base', '<base> elements'],
@@ -429,16 +430,44 @@ const PROHIBITED_TAGS = new Map([
   ['embed', '<embed> elements'],
 ])
 
+function isHtmlWhitespace(code: number): boolean {
+  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32
+}
+
+function isTagNameTerminator(code: number): boolean {
+  return isHtmlWhitespace(code) || code === 47 || code === 62
+}
+
 function findTagEnd(source: string, start: number): number {
-  let quote = ''
+  let state: 'beforeName' | 'name' | 'afterName' | 'beforeValue' | 'unquoted' = 'beforeName'
+  let quote = 0
   for (let index = start; index < source.length; index++) {
-    const character = source[index]
+    const code = source.charCodeAt(index)
     if (quote) {
-      if (character === quote) quote = ''
-    } else if (character === '"' || character === "'") {
-      quote = character
-    } else if (character === '>') {
-      return index
+      if (code === quote) {
+        quote = 0
+        state = 'beforeName'
+      }
+      continue
+    }
+    if (code === 62) return index
+    if (isHtmlWhitespace(code)) {
+      if (state === 'name') state = 'afterName'
+      else if (state === 'unquoted') state = 'beforeName'
+      continue
+    }
+    if (code === 47) {
+      if (state === 'name' || state === 'afterName') state = 'beforeName'
+      else if (state === 'beforeValue') state = 'unquoted'
+      continue
+    }
+    if (state === 'beforeValue') {
+      if (code === 34 || code === 39) quote = code
+      else state = 'unquoted'
+    } else if (code === 61 && (state === 'name' || state === 'afterName')) {
+      state = 'beforeValue'
+    } else if (state === 'beforeName' || state === 'afterName') {
+      state = 'name'
     }
   }
   return -1
@@ -469,10 +498,6 @@ function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
 }
 
-function isTagNameChar(code: number): boolean {
-  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 58 || code === 45
-}
-
 function parseOpeningTags(source: string): HtmlTag[] {
   const tags: HtmlTag[] = []
   let cursor = 0
@@ -494,12 +519,12 @@ function parseOpeningTags(source: string): HtmlTag[] {
       continue
     }
     let nameEnd = start + 2
-    while (nameEnd < source.length && isTagNameChar(source.charCodeAt(nameEnd))) nameEnd++
+    while (nameEnd < source.length && !isTagNameTerminator(source.charCodeAt(nameEnd))) nameEnd++
     const end = findTagEnd(source, nameEnd)
     if (end < 0) break
-    const name = source.slice(start + 1, nameEnd).toLowerCase()
+    const name = asciiLower(source.slice(start + 1, nameEnd))
     let attributeStart = nameEnd
-    while (attributeStart < end && source.charCodeAt(attributeStart) <= 32) attributeStart++
+    while (attributeStart < end && isHtmlWhitespace(source.charCodeAt(attributeStart))) attributeStart++
     const parsed = attributeStart === end || (attributeStart + 1 === end && source.charCodeAt(attributeStart) === 47)
       ? { attributes: EMPTY_ATTRIBUTES, valueRanges: EMPTY_VALUE_RANGES, duplicateAttribute: null }
       : parseAttributes(source.slice(attributeStart, end), attributeStart)
@@ -690,7 +715,7 @@ function visitTagImages(
   tag: HtmlTag,
   onImage: (url: string, range: SourceRange, css: boolean) => void,
 ): void {
-  const getLower = () => (entry.lower ??= html.toLowerCase())
+  const getLower = () => (entry.lower ??= asciiLower(html))
   for (const [name, range] of tag.valueRanges) {
     const raw = tag.attributes.get(name)!
     let url: string | null = null
@@ -712,9 +737,8 @@ function visitTagImages(
 }
 
 function visitTagFontImports(html: string, content: SourceRange, onImport: (url: string, start: number, end: number) => void): void {
-  const at = html.indexOf('@', content.start)
-  if (at < 0 || at >= content.end) return
   const css = html.slice(content.start, content.end)
+  if (!css.includes('@')) return
   for (const match of css.matchAll(GOOGLE_FONTS_IMPORT)) {
     const url = googleFontsStylesheetUrl(match[2] ?? match[4])
     if (!url) continue
@@ -851,41 +875,43 @@ const STYLE_QUOTES = ['"', "'"]
 
 // The url() tokens in a CSS range whose argument is a remote image URL, skipping
 // comments and strings. An argument with a CSS escape is left alone (and stays blocked).
-// `lower` is the whole source lowercased once by the caller; every scan stays inside `range`.
+// `lower` is the whole source ASCII-lowercased once by the caller; every scan runs on a slice of `range`.
 function cssUrlEdits(source: string, lower: string, range: SourceRange, inAttribute: boolean): (SourceRange & { url: string })[] {
-  const firstUrl = lower.indexOf('url(', range.start)
-  if (firstUrl < 0 || firstUrl >= range.end) return []
+  const lowerSlice = lower.slice(range.start, range.end)
+  if (!lowerSlice.includes('url(')) return []
+  const slice = source.slice(range.start, range.end)
+  const limit = slice.length
   const quotes = inAttribute ? ATTRIBUTE_QUOTES : STYLE_QUOTES
-  const quoteAt = (index: number) => quotes.find((quote) => lower.startsWith(quote, index))
+  const quoteAt = (index: number) => quotes.find((quote) => lowerSlice.startsWith(quote, index))
   // The next ")" at or after a position, remembered: positions only grow, so the
-  // whole range is searched once however many url( tokens never close.
+  // whole slice is searched once however many url( tokens never close.
   let nextClose = -1
   const closeAfter = (index: number) => {
     if (nextClose < index) {
-      nextClose = source.indexOf(')', index)
-      if (nextClose < 0 || nextClose >= range.end) nextClose = Number.POSITIVE_INFINITY
+      nextClose = slice.indexOf(')', index)
+      if (nextClose < 0) nextClose = Number.POSITIVE_INFINITY
     }
     return nextClose
   }
   const edits: (SourceRange & { url: string })[] = []
-  let index = range.start
-  while (index < range.end) {
-    if (lower.startsWith('/*', index)) {
-      const close = lower.indexOf('*/', index + 2)
-      index = close < 0 || close + 2 > range.end ? range.end : close + 2
+  let index = 0
+  while (index < limit) {
+    if (lowerSlice.startsWith('/*', index)) {
+      const close = lowerSlice.indexOf('*/', index + 2)
+      index = close < 0 ? limit : close + 2
       continue
     }
     const quote = quoteAt(index)
     if (quote) {
-      index = stringEnd(lower, index + quote.length, quote, range.end)
+      index = stringEnd(lowerSlice, index + quote.length, quote, limit)
       continue
     }
-    if (lower.startsWith('url(', index) && !/[\w-]/.test(lower[index - 1] ?? '')) {
-      const token = cssUrlToken(source, lower, index + 4, range.end, quoteAt, closeAfter)
+    if (lowerSlice.startsWith('url(', index) && !/[\w-]/.test(lowerSlice[index - 1] ?? '')) {
+      const token = cssUrlToken(slice, lowerSlice, index + 4, limit, quoteAt, closeAfter)
       if (token) {
         const value = (inAttribute ? decodeAttribute(token.value) : token.value).trim()
         const url = value.includes('\\') ? null : imageReference(value)
-        if (url) edits.push({ start: index, end: token.end, url })
+        if (url) edits.push({ start: range.start + index, end: range.start + token.end, url })
         index = token.end
         continue
       }
@@ -986,7 +1012,7 @@ export function validateDesignArtifactHtml(html: string, { remoteImages = remote
     return { ok: false, error: 'design artifact must not contain markup declarations' }
   }
 
-  const normalized = source.toLowerCase()
+  const normalized = asciiLower(source)
   const htmlBounds = findSingleTagBounds(normalized, 'html')
   if (!htmlBounds) return { ok: false, error: 'design artifact must contain exactly one <html> element' }
   const headBounds = findSingleTagBounds(normalized, 'head')

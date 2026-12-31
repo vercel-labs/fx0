@@ -174,8 +174,13 @@ test('same-origin font redirects work and retain DNS pinning and a browser user 
   assert.equal(requests.length, 2)
   assert.equal(requests[1].url, 'https://fonts.googleapis.com/css2?family=Inter')
   assert.match(requests[1].options.headers['user-agent'], /Chrome/)
+  assert.equal(requests[1].options.headers['accept-encoding'], 'gzip')
   assert.ok(requests[1].options.agent instanceof https.Agent)
   assert.equal(requests[1].options.agent.options.keepAlive, true)
+  assert.equal(requests[1].options.agent.options.maxSockets, 16)
+  assert.equal(requests[1].options.agent.options.maxTotalSockets, 32)
+  assert.equal(requests[1].options.agent.options.maxFreeSockets, 8)
+  assert.equal(requests[1].options.agent.options.timeout, 30_000)
   requests[1].options.lookup('fonts.googleapis.com', { all: true }, (error, addresses) => {
     assert.equal(error, null)
     assert.deepEqual(addresses, [{ address: '93.184.216.34', family: 4 }])
@@ -188,6 +193,9 @@ test('unusable font responses throw instead of producing an empty cached stylesh
   t.mock.restoreAll()
   transport(t, [{ body: 'not a font' }])
   await assert.rejects(fetchGoogleFontFile(FILE, AbortSignal.timeout(1000)), /Not a woff2 font/)
+  t.mock.restoreAll()
+  transport(t, [{ headers: { 'content-type': 'text/css', 'content-encoding': 'br' }, body: 'body{}' }])
+  await assert.rejects(fetchGoogleFontsStylesheet(INTER, AbortSignal.timeout(1000)), /Unsupported content encoding/)
   t.mock.restoreAll()
   const italic = GOOGLE_CSS.replaceAll('/latin.woff2', '/italic.woff2').replaceAll('font-style: normal', 'font-style: italic')
   transport(t, [{ body: GOOGLE_CSS + italic }, { body: WOFF2 }, { statusCode: 502 }])
@@ -210,6 +218,8 @@ test('font downloads have a file cap, bounded concurrency and one deadline for C
   await loadGoogleFontCss(INTER)
   assert.equal(requests.length, 2)
   assert.equal(requests[0].options.signal, requests[1].options.signal)
+  assert.equal(requests[1].options.agent, requests[0].options.agent)
+  assert.equal(requests[1].options.agent.options.keepAlive, true)
 })
 
 test('font budgets stop further batches and bound serialized CSS even when a file has aliases', async () => {

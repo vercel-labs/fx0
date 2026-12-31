@@ -1,7 +1,9 @@
 const DRAFT_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; base-uri 'none'; form-action 'none'"
 export const EMPTY_DRAFT_DOCUMENT = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${DRAFT_CSP}"><meta name="color-scheme" content="light dark"></head><body></body></html>`
 
-const BLOCKED_SELECTOR = 'meta,base,script,noscript,iframe,frame,object,embed,form,animate,set,animateMotion,animateTransform'
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
+const BLOCKED_SELECTOR = 'meta,base,script,noscript,template,iframe,frame,object,embed,form,animate,set,animateMotion,animateTransform'
+const SHADOWROOT_ATTRIBUTE = /^shadowroot/i
 const CLOSE_SCRIPT = /<\/script/gi
 const CLOSE_STYLE = /<\/style/gi
 const DATA_URL = /^data:/i
@@ -42,12 +44,29 @@ function rootAttributes(html: string): Map<string, string> {
 // published design embeds the real one, never the browser's broken-image icon.
 const DRAFT_IMAGE_PLACEHOLDER = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="100%" height="100%" fill="#808080" fill-opacity="0.15"/></svg>')}`
 
+function getDocumentElement(doc: Document): HTMLElement {
+  return Object.getOwnPropertyDescriptor(Document.prototype, 'documentElement')!.get!.call(doc) as HTMLElement
+}
+
+function getDocumentHead(doc: Document): HTMLHeadElement | null {
+  return Object.getOwnPropertyDescriptor(Document.prototype, 'head')!.get!.call(doc) as HTMLHeadElement | null
+}
+
+function getDocumentBody(doc: Document): HTMLElement | null {
+  return Object.getOwnPropertyDescriptor(Document.prototype, 'body')!.get!.call(doc) as HTMLElement | null
+}
+
+function createDocElement<K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K): HTMLElementTagNameMap[K] {
+  return Document.prototype.createElement.call(doc, tag) as HTMLElementTagNameMap[K]
+}
+
 function clean(element: Element) {
   const image = element.localName === 'img'
   for (const attribute of [...element.attributes]) {
     const name = attribute.name.toLowerCase()
     const value = attribute.value.trim()
-    if (name.startsWith('on') || name === 'target' || name === 'srcdoc' || name === 'srcset' ||
+    if (name.startsWith('on') || SHADOWROOT_ATTRIBUTE.test(attribute.name) || (image && name === 'name') ||
+      name === 'target' || name === 'srcdoc' || name === 'srcset' ||
       ((name === 'src' || name === 'poster' || name === 'background') && !DATA_URL.test(value)) ||
       ((name === 'href' || name === 'xlink:href') && !value.startsWith('#') && !(element.localName === 'image' && DATA_IMAGE_URL.test(value)))) {
       element.removeAttribute(attribute.name)
@@ -58,7 +77,7 @@ function clean(element: Element) {
 
 function cleanRootAttributes(raw: string | undefined): Element | null {
   if (!raw || !raw.trim()) return null
-  const wrapper = document.createElement('template')
+  const wrapper = createDocElement(document, 'template')
   wrapper.innerHTML = `<div ${raw}></div>`
   const element = wrapper.content.firstElementChild!
   clean(element)
@@ -66,7 +85,7 @@ function cleanRootAttributes(raw: string | undefined): Element | null {
 }
 
 function prepareDraft(html: string) {
-  const template = document.createElement('template')
+  const template = createDocElement(document, 'template')
   template.innerHTML = html
   for (const node of template.content.querySelectorAll(BLOCKED_SELECTOR)) node.remove()
   for (const node of template.content.querySelectorAll('*')) clean(node)
@@ -118,7 +137,7 @@ function patchChildren(target: Node, source: Node) {
         target.insertBefore(match, current)
         current = match
       } else {
-        target.insertBefore(owner.importNode(desired, true), current)
+        target.insertBefore(Document.prototype.importNode.call(owner, desired, true), current)
         continue
       }
     }
@@ -142,27 +161,27 @@ function patchNode(target: Node, source: Node) {
 }
 
 function isExpectedDraftHead(head: HTMLHeadElement): boolean {
-  if (head.attributes.length !== 0 || head.childNodes.length !== 2) return false
+  if (head.namespaceURI !== HTML_NS || head.localName !== 'head' || head.attributes.length !== 0 || head.childNodes.length !== 2) return false
   const first = head.childNodes[0] as Element
   const second = head.childNodes[1] as Element
-  return first.nodeType === 1 && first.localName === 'meta' && first.attributes.length === 2 &&
+  return first.nodeType === 1 && first.namespaceURI === HTML_NS && first.localName === 'meta' && first.attributes.length === 2 &&
     first.getAttribute('http-equiv') === 'Content-Security-Policy' && first.getAttribute('content') === DRAFT_CSP &&
-    second.nodeType === 1 && second.localName === 'meta' && second.attributes.length === 2 &&
+    second.nodeType === 1 && second.namespaceURI === HTML_NS && second.localName === 'meta' && second.attributes.length === 2 &&
     second.getAttribute('name') === 'color-scheme' && second.getAttribute('content') === 'light dark'
 }
 
-function ensureDraftHead(target: Document): HTMLHeadElement {
-  let head = target.head
-  if (!head) {
-    head = target.createElement('head')
-    target.documentElement.insertBefore(head, target.documentElement.firstChild)
+function ensureDraftHead(target: Document, root: HTMLElement): HTMLHeadElement {
+  let head = getDocumentHead(target)
+  if (!head || head.namespaceURI !== HTML_NS || head.localName !== 'head' || head.parentNode !== root) {
+    head = createDocElement(target, 'head')
+    root.insertBefore(head, root.firstChild)
   }
   if (!isExpectedDraftHead(head)) {
     syncAttributes(head, null)
-    const csp = target.createElement('meta')
+    const csp = createDocElement(target, 'meta')
     csp.setAttribute('http-equiv', 'Content-Security-Policy')
     csp.setAttribute('content', DRAFT_CSP)
-    const scheme = target.createElement('meta')
+    const scheme = createDocElement(target, 'meta')
     scheme.setAttribute('name', 'color-scheme')
     scheme.setAttribute('content', 'light dark')
     head.replaceChildren(csp, scheme)
@@ -174,12 +193,13 @@ function ensureDraftHead(target: Document): HTMLHeadElement {
 // Unchanged elements, styles, scroll position and the browsing context survive.
 export function patchDraftDocument(target: Document, html: string): void {
   const { template, htmlAttrs, bodyAttrs } = prepareDraft(html)
-  const root = target.documentElement
+  const root = getDocumentElement(target)
   syncAttributes(root, htmlAttrs)
-  const head = ensureDraftHead(target)
-  let body = target.body?.localName === 'body' ? target.body : null
+  const head = ensureDraftHead(target, root)
+  const rawBody = getDocumentBody(target)
+  let body = rawBody?.namespaceURI === HTML_NS && rawBody.localName === 'body' && rawBody.parentNode === root ? rawBody : null
   if (!body) {
-    body = target.createElement('body')
+    body = createDocElement(target, 'body')
     root.appendChild(body)
   }
   for (let child = root.firstChild; child;) {

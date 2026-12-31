@@ -3,7 +3,7 @@ import https from 'node:https'
 import dns from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
 import type { Duplex } from 'node:stream'
-import { createBrotliDecompress, createGunzip } from 'node:zlib'
+import { createGunzip } from 'node:zlib'
 
 // web_fetch takes its URL from the model, and the model takes it from whatever it
 // read. So a fetch may only reach public addresses: every address a host resolves
@@ -21,11 +21,22 @@ const MAX_NEGATIVE_CACHE_KEY_LENGTH = 4096
 const ZLIB_CHUNK_BYTES = 16 * 1024
 const AGENT_OPTIONS = {
   keepAlive: true,
-  maxSockets: 32,
-  maxTotalSockets: 128,
-  maxFreeSockets: 16,
+  maxSockets: 16,
+  maxTotalSockets: 32,
+  maxFreeSockets: 8,
   timeout: 30_000,
 } as const
+const TRUSTED_KEEP_ALIVE_ORIGINS = new Set(['https://fonts.googleapis.com', 'https://fonts.gstatic.com'])
+const NEGATIVE_CACHEABLE_STATUSES = new Set([400, 403, 404, 410])
+
+class NegativeCacheableError extends Error {}
+class StaleSocketError extends Error {
+  override cause: unknown
+  constructor(cause: unknown) {
+    super('Stale reused socket')
+    this.cause = cause
+  }
+}
 // Matches lib/tools.ts TEXT_TYPE so binary responses skip buffering in fetchPublicText
 // while still letting web_fetch return its content-type error message.
 const TEXT_TYPE = /^(?:text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:json|xml|javascript|ecmascript)\b)/i
@@ -103,12 +114,12 @@ async function cachedDnsLookup(hostname: string, options: { all: true }): Promis
 async function fetchWithNegativeCache<T>(key: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
   signal.throwIfAborted()
   const cachedError = key.length <= MAX_NEGATIVE_CACHE_KEY_LENGTH ? cacheGet(negativeCache, key) : undefined
-  if (cachedError !== undefined) throw new Error(cachedError)
+  if (cachedError !== undefined) throw new NegativeCacheableError(cachedError)
   try {
     return await fn()
   } catch (error) {
-    if (!signal.aborted && key.length <= MAX_NEGATIVE_CACHE_KEY_LENGTH) {
-      cacheSet(negativeCache, key, error instanceof Error ? error.message : 'Fetch failed', NEGATIVE_CACHE_MAX, NEGATIVE_CACHE_TTL_MS)
+    if (!signal.aborted && error instanceof NegativeCacheableError && key.length <= MAX_NEGATIVE_CACHE_KEY_LENGTH) {
+      cacheSet(negativeCache, key, error.message, NEGATIVE_CACHE_MAX, NEGATIVE_CACHE_TTL_MS)
     }
     throw error
   }
@@ -123,10 +134,10 @@ interface PinnedOptions {
 
 function assertPinnedPublic(options: (http.ClientRequestArgs & PinnedOptions) | undefined): string {
   const pinned = options?.[PINNED_ADDRESS]
-  if (!pinned || !isPublicAddress(pinned)) throw new Error('Non-public address')
+  if (!pinned || !isPublicAddress(pinned)) throw new NegativeCacheableError('Non-public address')
   const rawHost = typeof options?.host === 'string' ? options.host : typeof options?.hostname === 'string' ? options.hostname : ''
   const host = rawHost.replace(/^\[|\]$/g, '')
-  if (host && isIP(host) && host !== pinned) throw new Error('Non-public address')
+  if (host && isIP(host) && host !== pinned) throw new NegativeCacheableError('Non-public address')
   return pinned
 }
 
@@ -137,20 +148,8 @@ function assertPinnedConnection(options: http.ClientRequestArgs & PinnedOptions)
   if (!isIP(host) && typeof options.lookup !== 'function') throw new Error('DNS lookup must be pinned')
 }
 
-// Keep-alive pools keyed strictly by the already-validated public IP (and TLS SNI for HTTPS)
-// so a socket opened for one resolved IP can never be reused for another.
-class PinnedHttpAgent extends http.Agent {
-  getName(options?: http.ClientRequestArgs): string {
-    const pinned = assertPinnedPublic(options as (http.ClientRequestArgs & PinnedOptions) | undefined)
-    return `${super.getName(options)}:[${pinned}]`
-  }
-
-  createConnection(options: http.ClientRequestArgs, callback?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
-    assertPinnedConnection(options as http.ClientRequestArgs & PinnedOptions)
-    return super.createConnection(options, callback)
-  }
-}
-
+// Keep-alive pool for trusted Google Fonts origins, keyed strictly by the already-validated
+// public IP and TLS SNI so a socket opened for one resolved IP can never be reused for another.
 class PinnedHttpsAgent extends https.Agent {
   getName(options?: https.RequestOptions): string {
     const pinned = assertPinnedPublic(options as (http.ClientRequestArgs & PinnedOptions) | undefined)
@@ -164,17 +163,16 @@ class PinnedHttpsAgent extends https.Agent {
   }
 }
 
-const httpAgent = new PinnedHttpAgent(AGENT_OPTIONS)
 const httpsAgent = new PinnedHttpsAgent(AGENT_OPTIONS)
 
 export async function publicDestination(input: string, resolve: LookupAll = dns.lookup) {
   const url = new URL(input)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid public URL')
   const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
-  if (!hostname || /(?:^|\.)(?:localhost|local|internal|home|lan)$/.test(hostname)) throw new Error('Private hostname')
+  if (!hostname || /(?:^|\.)(?:localhost|local|internal|home|lan)$/.test(hostname)) throw new NegativeCacheableError('Private hostname')
   const literal = isIP(hostname)
   const addresses = literal ? [{ address: hostname, family: literal }] : await resolve(hostname, { all: true })
-  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) throw new Error('Non-public address')
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) throw new NegativeCacheableError('Non-public address')
   return { url, address: addresses[0] }
 }
 
@@ -185,6 +183,7 @@ export const MAX_IMAGE_FETCH_BYTES = 1.25 * 1024 * 1024
 interface FetchOptions {
   maxBytes: number
   httpsOnly?: boolean
+  keepAlive?: boolean
   accept?: string
   userAgent?: string
   allowedOrigin?: string
@@ -222,6 +221,7 @@ export async function fetchGoogleFontsStylesheet(input: string, signal: AbortSig
   return fetchWithNegativeCache(`font-css:${input}`, signal, async () => {
     const { body } = await fetchGoogleFonts(input, 'fonts.googleapis.com', signal, {
       maxBytes: MAX_FETCH_BYTES,
+      keepAlive: true,
       accept: 'text/css,*/*;q=0.1',
       allowedContentType: CSS_TYPE,
       contentTypeError: 'Font request failed',
@@ -236,11 +236,12 @@ export async function fetchGoogleFontFile(input: string, signal: AbortSignal): P
   return fetchWithNegativeCache(`font-file:${input}`, signal, async () => {
     const { body } = await fetchGoogleFonts(input, 'fonts.gstatic.com', signal, {
       maxBytes: MAX_FONT_FETCH_BYTES,
+      keepAlive: true,
       accept: 'font/woff2',
       allowedContentType: WOFF2_TYPE,
       contentTypeError: 'Not a woff2 font',
     })
-    if (body.subarray(0, 4).toString('latin1') !== 'wOF2') throw new Error('Not a woff2 font')
+    if (body.subarray(0, 4).toString('latin1') !== 'wOF2') throw new NegativeCacheableError('Not a woff2 font')
     return body
   })
 }
@@ -262,23 +263,21 @@ async function fetchGoogleFonts(input: string, host: string, signal: AbortSignal
   })
 }
 
-async function readResponseBody(response: http.IncomingMessage, maxBytes: number, encoding: 'identity' | 'gzip' | 'br'): Promise<Buffer> {
+async function readResponseBody(response: http.IncomingMessage, maxBytes: number, encoding: 'identity' | 'gzip'): Promise<Buffer> {
   if (encoding === 'identity') {
     const chunks: Buffer[] = []
     let bytes = 0
     for await (const chunk of response) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       bytes += buffer.length
-      if (bytes > maxBytes) throw new Error('Response too large')
+      if (bytes > maxBytes) throw new NegativeCacheableError('Response too large')
       chunks.push(buffer)
     }
     return Buffer.concat(chunks, bytes)
   }
   // Streaming zlib decoders ignore maxOutputLength, so bound chunkSize and enforce maxBytes
   // on both compressed and decompressed bytes, destroying both streams immediately on overflow.
-  const decoder = encoding === 'gzip'
-    ? createGunzip({ chunkSize: ZLIB_CHUNK_BYTES })
-    : createBrotliDecompress({ chunkSize: ZLIB_CHUNK_BYTES })
+  const decoder = createGunzip({ chunkSize: ZLIB_CHUNK_BYTES })
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = []
     let compressed = 0
@@ -296,7 +295,7 @@ async function readResponseBody(response: http.IncomingMessage, maxBytes: number
     response.on('data', (chunk: Buffer | string) => {
       if (settled) return
       compressed += Buffer.byteLength(chunk)
-      if (compressed > maxBytes) fail(new Error('Response too large'))
+      if (compressed > maxBytes) fail(new NegativeCacheableError('Response too large'))
     })
     response.on('error', fail)
     response.on('aborted', () => fail(new Error('Fetch aborted')))
@@ -307,7 +306,7 @@ async function readResponseBody(response: http.IncomingMessage, maxBytes: number
       if (settled) return
       decompressed += chunk.length
       if (decompressed > maxBytes) {
-        fail(new Error('Response too large'))
+        fail(new NegativeCacheableError('Response too large'))
         return
       }
       chunks.push(chunk)
@@ -325,13 +324,74 @@ async function readResponseBody(response: http.IncomingMessage, maxBytes: number
   })
 }
 
+async function sendPinnedGet(
+  url: URL,
+  address: ResolvedAddress,
+  hostname: string,
+  headers: Record<string, string>,
+  useKeepAlive: boolean,
+  signal: AbortSignal,
+): Promise<http.IncomingMessage> {
+  const isHttps = url.protocol === 'https:'
+  // Keep the URL hostname for Host and TLS certificate verification; disable
+  // autoSelectFamily so the socket strictly matches the single pinned IP pool key.
+  const lookup: http.RequestOptions['lookup'] = (_hostname, lookupOptions, callback) => {
+    if (lookupOptions.all) callback(null, [address])
+    else callback(null, address.address, address.family)
+  }
+  for (let attempt = 0; ; attempt++) {
+    const usePooledAgent = attempt === 0 && useKeepAlive
+    try {
+      return await new Promise<http.IncomingMessage>((resolve, reject) => {
+        let responded = false
+        const onResponse = (incoming: http.IncomingMessage) => {
+          responded = true
+          resolve(incoming)
+        }
+        const request = isHttps
+          ? https.request(url, {
+            signal,
+            agent: usePooledAgent ? httpsAgent : false,
+            family: address.family,
+            autoSelectFamily: false,
+            ...(isIP(hostname) ? {} : { servername: hostname }),
+            ...(usePooledAgent ? { [PINNED_ADDRESS]: address.address } : {}),
+            headers,
+            lookup,
+          } as https.RequestOptions, onResponse)
+          : http.request(url, {
+            signal,
+            agent: false,
+            family: address.family,
+            autoSelectFamily: false,
+            headers,
+            lookup,
+          } as http.RequestOptions, onResponse)
+        request.on('error', (error: unknown) => {
+          if (responded) return
+          const code = error && typeof error === 'object' ? (error as NodeJS.ErrnoException).code : undefined
+          if (attempt === 0 && !signal.aborted && request.reusedSocket && (code === 'ECONNRESET' || code === 'EPIPE')) {
+            reject(new StaleSocketError(error))
+            return
+          }
+          reject(error)
+        })
+        request.end()
+      })
+    } catch (error) {
+      if (error instanceof StaleSocketError && attempt === 0 && !signal.aborted) continue
+      throw error instanceof StaleSocketError ? error.cause : error
+    }
+  }
+}
+
 /** DNS validation and the connection share the same address; never resolve again. */
 async function fetchPublic(input: string, signal: AbortSignal, options: FetchOptions) {
   let next = input
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     signal.throwIfAborted()
     // Check before DNS and connection, not just after the last redirect.
-    if (options.allowedOrigin && new URL(next).origin !== options.allowedOrigin) throw new Error('Disallowed fetch origin')
+    if (options.allowedOrigin && new URL(next).origin !== options.allowedOrigin) throw new NegativeCacheableError('Disallowed fetch origin')
     const destination = await new Promise<Awaited<ReturnType<typeof publicDestination>>>((resolve, reject) => {
       const abort = () => reject(signal.reason)
       signal.addEventListener('abort', abort, { once: true })
@@ -339,44 +399,18 @@ async function fetchPublic(input: string, signal: AbortSignal, options: FetchOpt
     })
     signal.throwIfAborted()
     const { url, address } = destination
-    if (options.httpsOnly && url.protocol !== 'https:') throw new Error('HTTPS required')
+    if (options.httpsOnly && url.protocol !== 'https:') throw new NegativeCacheableError('HTTPS required')
     const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
-    const isHttps = url.protocol === 'https:'
-    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
-      const headers = {
-        'user-agent': options.userAgent ?? 'fx0/1.0',
-        'accept-encoding': 'gzip, br',
-        ...(options.accept ? { accept: options.accept } : {}),
-      }
-      // Keep the URL hostname for Host and TLS certificate verification; disable
-      // autoSelectFamily so the socket strictly matches the single pinned IP pool key.
-      const lookup: http.RequestOptions['lookup'] = (_hostname, lookupOptions, callback) => {
-        if (lookupOptions.all) callback(null, [address])
-        else callback(null, address.address, address.family)
-      }
-      const request = isHttps
-        ? https.request(url, {
-          signal,
-          agent: httpsAgent,
-          family: address.family,
-          autoSelectFamily: false,
-          ...(isIP(hostname) ? {} : { servername: hostname }),
-          [PINNED_ADDRESS]: address.address,
-          headers,
-          lookup,
-        } as https.RequestOptions, resolve)
-        : http.request(url, {
-          signal,
-          agent: httpAgent,
-          family: address.family,
-          autoSelectFamily: false,
-          [PINNED_ADDRESS]: address.address,
-          headers,
-          lookup,
-        } as http.RequestOptions, resolve)
-      request.on('error', reject)
-      request.end()
-    })
+    const useKeepAlive = url.protocol === 'https:' && options.keepAlive === true &&
+      options.allowedOrigin !== undefined && TRUSTED_KEEP_ALIVE_ORIGINS.has(options.allowedOrigin) &&
+      url.origin === options.allowedOrigin
+    const headers = {
+      'user-agent': options.userAgent ?? 'fx0/1.0',
+      'accept-encoding': 'gzip',
+      ...(options.accept ? { accept: options.accept } : {}),
+    }
+    const response = await sendPinnedGet(url, address, hostname, headers, useKeepAlive, signal)
+    const responseSocket = response.socket
     const abortBody = () => response.destroy(new Error('Fetch aborted'))
     signal.addEventListener('abort', abortBody, { once: true })
     let finished = false
@@ -384,20 +418,24 @@ async function fetchPublic(input: string, signal: AbortSignal, options: FetchOpt
       signal.throwIfAborted()
       const status = response.statusCode ?? 502
       if ([301, 302, 303, 307, 308].includes(status) && response.headers.location) {
-        if (hop === MAX_REDIRECTS) throw new Error('Too many redirects')
+        if (hop === MAX_REDIRECTS) throw new NegativeCacheableError('Too many redirects')
         next = new URL(response.headers.location, url).href
         continue
       }
-      if (options.statusError && (status < 200 || status > 299)) throw new Error(options.statusError)
+      if (options.statusError && (status < 200 || status > 299)) {
+        throw NEGATIVE_CACHEABLE_STATUSES.has(status)
+          ? new NegativeCacheableError(options.statusError)
+          : new Error(options.statusError)
+      }
       const contentType = response.headers['content-type']
       if (options.allowedContentType && contentType && !options.allowedContentType.test(contentType.trim())) {
         if (options.emptyBodyOnDisallowedType) return { status, url: url.href, body: Buffer.alloc(0), contentType }
-        throw new Error(options.contentTypeError ?? 'Unsupported content type')
+        throw new NegativeCacheableError(options.contentTypeError ?? 'Unsupported content type')
       }
       const rawLength = response.headers['content-length']
       if (rawLength !== undefined) {
         const contentLength = Number(rawLength)
-        if (Number.isFinite(contentLength) && contentLength > options.maxBytes) throw new Error('Response too large')
+        if (Number.isFinite(contentLength) && contentLength > options.maxBytes) throw new NegativeCacheableError('Response too large')
       }
       if (status === 204 || status === 304) {
         return { status, url: url.href, body: Buffer.alloc(0), contentType }
@@ -405,16 +443,18 @@ async function fetchPublic(input: string, signal: AbortSignal, options: FetchOpt
       const rawEncoding = response.headers['content-encoding']?.trim().toLowerCase()
       const encoding = !rawEncoding || rawEncoding === 'identity' ? 'identity'
         : rawEncoding === 'gzip' || rawEncoding === 'x-gzip' ? 'gzip'
-          : rawEncoding === 'br' ? 'br'
-            : null
-      if (!encoding) throw new Error('Unsupported content encoding')
+          : null
+      if (!encoding) throw new NegativeCacheableError('Unsupported content encoding')
       const body = await readResponseBody(response, options.maxBytes, encoding)
       finished = response.readableEnded
       return { status, url: url.href, body, contentType }
     } finally {
       signal.removeEventListener('abort', abortBody)
-      if (!finished) response.destroy()
+      if (!finished) {
+        response.destroy()
+        ;(response.socket ?? responseSocket)?.destroy()
+      }
     }
   }
-  throw new Error('Too many redirects')
+  throw new NegativeCacheableError('Too many redirects')
 }

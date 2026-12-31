@@ -53,16 +53,15 @@ function transport(t, replies, resolve = lookup) {
   return requests
 }
 
-test('connections pin DNS, pool keep-alive per IP, preserve Host, and validate every redirect before connecting', async (t) => {
+test('connections pin DNS, disable keep-alive for arbitrary origins, preserve Host, and validate every redirect before connecting', async (t) => {
   const requests = transport(t, [{ statusCode: 302, headers: { location: 'http://127.0.0.1/private' }, chunks: [] }])
   await assert.rejects(fetchPublicText('http://example.com', new AbortController().signal))
   assert.equal(requests.length, 1)
   const { agent, lookup: pinnedLookup, headers, family, autoSelectFamily } = requests[0].options
-  assert.ok(agent instanceof http.Agent)
-  assert.equal(agent.options.keepAlive, true)
+  assert.equal(agent, false)
   assert.equal(family, 4)
   assert.equal(autoSelectFamily, false)
-  assert.equal(headers['accept-encoding'], 'gzip, br')
+  assert.equal(headers['accept-encoding'], 'gzip')
   pinnedLookup('example.com', { all: true }, (error, addresses) => {
     assert.equal(error, null)
     assert.deepEqual(addresses, [{ address: publicIp, family: 4 }])
@@ -74,10 +73,19 @@ test('connections pin DNS, pool keep-alive per IP, preserve Host, and validate e
   })
 })
 
-test('keep-alive agents key sockets by pinned IP and SNI and reject unpinned/private connections', async (t) => {
+test('keep-alive pooling is restricted to Google Fonts origins, keys by pinned IP and SNI, and rejects unpinned/private connections', async (t) => {
   const secondIp = '93.184.216.35'
-  const requests = []
+  const httpRequests = []
   t.mock.method(http, 'request', (url, options, callback) => {
+    const request = new EventEmitter()
+    request.end = () => queueMicrotask(() => {
+      callback(Object.assign(Readable.from([Buffer.from('ok')], { objectMode: false }), { statusCode: 200, headers: {} }))
+    })
+    httpRequests.push({ url: url.href, options })
+    return request
+  })
+  const httpsRequests = []
+  t.mock.method(https, 'request', (url, options, callback) => {
     const request = new EventEmitter()
     let pushed = false
     const response = new Readable({
@@ -85,58 +93,68 @@ test('keep-alive agents key sockets by pinned IP and SNI and reject unpinned/pri
       read() {
         if (pushed) return
         pushed = true
-        this.push(Buffer.from('ok'))
+        this.push(Buffer.from(url.hostname === 'fonts.gstatic.com' ? 'wOF2ok' : 'ok'))
         this.push(null)
       },
     })
     let destroyCalls = 0
     const origDestroy = response.destroy.bind(response)
     response.destroy = (...args) => { destroyCalls++; return origDestroy(...args) }
-    Object.assign(response, { statusCode: 200, headers: {} })
+    const headers = url.hostname === 'fonts.googleapis.com' ? { 'content-type': 'text/css' }
+      : url.hostname === 'fonts.gstatic.com' ? { 'content-type': 'font/woff2' }
+        : {}
+    Object.assign(response, { statusCode: 200, headers })
     request.end = () => queueMicrotask(() => callback(response))
-    requests.push({ url: url.href, options, response, destroyCalls: () => destroyCalls })
+    httpsRequests.push({ url: url.href, options, response, destroyCalls: () => destroyCalls })
     return request
   })
   let activeIp = publicIp
   t.mock.method(dns, 'lookup', async () => [{ address: activeIp, family: 4 }])
 
+  // Arbitrary origins (HTTP/HTTPS text, HTTPS image, and even Google Fonts via generic fetchers) never pool keep-alive sockets.
   await fetchPublicText('http://example.com/1', new AbortController().signal)
-  await fetchPublicText('http://example.com/2', new AbortController().signal)
-  assert.equal(requests[0].options.agent, requests[1].options.agent)
-  assert.equal(requests[0].destroyCalls(), 0, 'completed response does not call destroy() and preserves keep-alive socket')
-  assert.equal(requests[0].response.destroyed, false)
-  const keyA = requests[0].options.agent.getName({ ...requests[0].options, host: 'example.com', port: 80 })
-  const keyA2 = requests[1].options.agent.getName({ ...requests[1].options, host: 'example.com', port: 80 })
-  assert.equal(keyA, keyA2)
+  assert.equal(httpRequests[0].options.agent, false)
+  await fetchPublicText('https://example.com/', new AbortController().signal)
+  await fetchPublicText(`https://${publicIp}/`, new AbortController().signal)
+  await fetchPublicImage('https://images.example.com/a.png', new AbortController().signal)
+  await fetchPublicText('https://fonts.googleapis.com/css2?family=Inter', new AbortController().signal)
+  assert.equal(httpsRequests[0].options.agent, false)
+  assert.equal(httpsRequests[0].options.servername, 'example.com')
+  assert.equal(httpsRequests[1].options.agent, false)
+  assert.equal(httpsRequests[1].options.servername, undefined, 'IP literals must not set TLS SNI servername')
+  assert.equal(httpsRequests[2].options.agent, false)
+  assert.equal(httpsRequests[3].options.agent, false, 'generic fetchPublicText must not opt into keep-alive even for Google Fonts')
+
+  // Trusted Google Fonts fetchers share the bounded PinnedHttpsAgent.
+  await fetchGoogleFontsStylesheet('https://fonts.googleapis.com/css2?family=Inter', new AbortController().signal)
+  await fetchGoogleFontFile('https://fonts.gstatic.com/s/inter.woff2', new AbortController().signal)
+  const cssReq = httpsRequests[4]
+  const fontReq = httpsRequests[5]
+  assert.ok(cssReq.options.agent instanceof https.Agent)
+  assert.equal(cssReq.options.agent, fontReq.options.agent)
+  assert.equal(cssReq.options.agent.options.keepAlive, true)
+  assert.equal(cssReq.options.agent.options.maxSockets, 16)
+  assert.equal(cssReq.options.agent.options.maxTotalSockets, 32)
+  assert.equal(cssReq.options.agent.options.maxFreeSockets, 8)
+  assert.equal(cssReq.options.agent.options.timeout, 30_000)
+  assert.equal(cssReq.destroyCalls(), 0, 'completed response does not call destroy() and preserves keep-alive socket')
+  assert.equal(cssReq.response.destroyed, false)
+
+  const keyA = cssReq.options.agent.getName({ ...cssReq.options, host: 'fonts.googleapis.com', port: 443 })
+  const keyFont = fontReq.options.agent.getName({ ...fontReq.options, host: 'fonts.gstatic.com', port: 443 })
+  assert.notEqual(keyA, keyFont)
 
   clearPublicFetchCaches()
   activeIp = secondIp
-  await fetchPublicText('http://example.com/3', new AbortController().signal)
-  const keyB = requests[2].options.agent.getName({ ...requests[2].options, host: 'example.com', port: 80 })
+  await fetchGoogleFontsStylesheet('https://fonts.googleapis.com/css2?family=Roboto', new AbortController().signal)
+  const cssReq2 = httpsRequests[6]
+  const keyB = cssReq2.options.agent.getName({ ...cssReq2.options, host: 'fonts.googleapis.com', port: 443 })
   assert.notEqual(keyA, keyB, 'a changed resolved IP must never share a pooled socket key')
 
-  assert.throws(() => requests[0].options.agent.getName({ host: 'example.com', port: 80 }), /Non-public address/)
-  assert.throws(() => requests[0].options.agent.createConnection({ host: '127.0.0.1', port: 80 }), /Non-public address/)
-  assert.throws(() => requests[0].options.agent.createConnection({ ...requests[0].options, host: 'example.com', port: 80, lookup: undefined }), /DNS lookup must be pinned/)
-  assert.throws(() => requests[0].options.agent.createConnection({ ...requests[0].options, host: '127.0.0.1', port: 80 }), /Non-public address/)
-
-  const httpsRequests = []
-  t.mock.method(https, 'request', (url, options, callback) => {
-    const request = new EventEmitter()
-    request.end = () => queueMicrotask(() => {
-      const response = Readable.from([Buffer.from('ok')], { objectMode: false })
-      Object.assign(response, { statusCode: 200, headers: {} })
-      callback(response)
-    })
-    httpsRequests.push({ url: url.href, options })
-    return request
-  })
-  await fetchPublicText('https://example.com/', new AbortController().signal)
-  await fetchPublicText(`https://${publicIp}/`, new AbortController().signal)
-  assert.ok(httpsRequests[0].options.agent instanceof https.Agent)
-  assert.equal(httpsRequests[0].options.agent.options.keepAlive, true)
-  assert.equal(httpsRequests[0].options.servername, 'example.com')
-  assert.equal(httpsRequests[1].options.servername, undefined, 'IP literals must not set TLS SNI servername')
+  assert.throws(() => cssReq.options.agent.getName({ host: 'fonts.googleapis.com', port: 443 }), /Non-public address/)
+  assert.throws(() => cssReq.options.agent.createConnection({ host: '127.0.0.1', port: 443 }), /Non-public address/)
+  assert.throws(() => cssReq.options.agent.createConnection({ ...cssReq.options, host: 'fonts.googleapis.com', port: 443, lookup: undefined }), /DNS lookup must be pinned/)
+  assert.throws(() => cssReq.options.agent.createConnection({ ...cssReq.options, host: '127.0.0.1', port: 443 }), /Non-public address/)
 })
 
 test('public redirect chains succeed and loops stop after five hops', async (t) => {
@@ -164,35 +182,54 @@ test('large advertised, chunked, truncated and unsupported compressed bodies are
   }
 })
 
-test('gzip and brotli responses decompress while enforcing maxBytes on both compressed and decompressed bytes', async (t) => {
+test('gzip decompresses with dual cap, brotli is rejected, and corrupt gzip destroys the socket', async (t) => {
   const text = 'hello compressed world '.repeat(200)
-  for (const [encoding, payload] of [
-    ['gzip', gzipSync(Buffer.from(text))],
-    ['br', brotliCompressSync(Buffer.from(text))],
-  ]) {
-    transport(t, [{ statusCode: 200, headers: { 'content-encoding': encoding }, chunks: [payload] }])
-    const result = await fetchPublicText('http://example.com', new AbortController().signal)
-    assert.equal(result.raw, text, encoding)
-    t.mock.restoreAll()
-    clearPublicFetchCaches()
-  }
+  transport(t, [{ statusCode: 200, headers: { 'content-encoding': 'gzip' }, chunks: [gzipSync(Buffer.from(text))] }])
+  const result = await fetchPublicText('http://example.com', new AbortController().signal)
+  assert.equal(result.raw, text)
+  t.mock.restoreAll()
+  clearPublicFetchCaches()
 
-  // Decompression bombs: tiny compressed payload expanding past MAX_FETCH_BYTES.
+  // Brotli is rejected to avoid WBITS=24 native RSS amplification.
+  transport(t, [{ statusCode: 200, headers: { 'content-encoding': 'br' }, chunks: [brotliCompressSync(Buffer.from(text))] }])
+  await assert.rejects(fetchPublicText('http://example.com', new AbortController().signal), /Unsupported content encoding/)
+  t.mock.restoreAll()
+  clearPublicFetchCaches()
+
+  // Decompression bomb: tiny gzip payload expanding past MAX_FETCH_BYTES.
   const zeros = Buffer.alloc(MAX_FETCH_BYTES + 2 * 1024 * 1024)
-  for (const [encoding, bomb] of [
-    ['gzip', gzipSync(zeros)],
-    ['br', brotliCompressSync(zeros)],
-  ]) {
-    assert.ok(bomb.length < MAX_FETCH_BYTES, `${encoding} fixture must fit compressed`)
-    transport(t, [{ statusCode: 200, headers: { 'content-encoding': encoding }, chunks: [bomb] }])
-    await assert.rejects(fetchPublicText('http://example.com', new AbortController().signal), /Response too large/, encoding)
-    t.mock.restoreAll()
-    clearPublicFetchCaches()
-  }
+  const bomb = gzipSync(zeros)
+  assert.ok(bomb.length < MAX_FETCH_BYTES, 'gzip fixture must fit compressed')
+  transport(t, [{ statusCode: 200, headers: { 'content-encoding': 'gzip' }, chunks: [bomb] }])
+  await assert.rejects(fetchPublicText('http://example.com', new AbortController().signal), /Response too large/)
+  t.mock.restoreAll()
+  clearPublicFetchCaches()
 
   // Compressed stream larger than MAX_FETCH_BYTES without Content-Length is rejected too.
   transport(t, [{ statusCode: 200, headers: { 'content-encoding': 'gzip' }, chunks: [gzipSync(Buffer.from('ok')), Buffer.alloc(MAX_FETCH_BYTES + 1)] }])
   await assert.rejects(fetchPublicText('http://example.com', new AbortController().signal), /Response too large/)
+  t.mock.restoreAll()
+  clearPublicFetchCaches()
+
+  // Corrupt gzip destroys both response and underlying socket so the socket cannot be returned to a pool.
+  let socketDestroyed = 0
+  let responseRef
+  t.mock.method(dns, 'lookup', lookup)
+  t.mock.method(https, 'request', (_url, _options, callback) => {
+    const request = new EventEmitter()
+    request.end = () => queueMicrotask(() => {
+      responseRef = Object.assign(Readable.from([Buffer.from('not-valid-gzip-data')], { objectMode: false }), {
+        statusCode: 200,
+        headers: { 'content-encoding': 'gzip', 'content-type': 'text/css' },
+        socket: { destroy() { socketDestroyed++ } },
+      })
+      callback(responseRef)
+    })
+    return request
+  })
+  await assert.rejects(fetchGoogleFontsStylesheet('https://fonts.googleapis.com/css2?family=Corrupt', new AbortController().signal))
+  assert.equal(responseRef.destroyed, true)
+  assert.equal(socketDestroyed, 1)
 })
 
 test('status and content-type are checked before buffering response chunks', async (t) => {
@@ -332,16 +369,92 @@ test('negative cache throttles repeated failed font/image fetches with 15s TTL a
   await assert.rejects(fetchPublicText('http://example.com/big', new AbortController().signal), /Response too large/)
   assert.equal(httpCalls, 2)
 
-  // Bounded to 128 entries.
+  // Transient failures (500, 429, ECONNRESET) are never negatively cached.
   clearPublicFetchCaches()
   httpsCalls = 0
-  nextStatus = 500
+  for (const status of [500, 429]) {
+    nextStatus = status
+    await assert.rejects(fetchPublicImage(`https://cdn.example/transient-${status}.png`, new AbortController().signal), /Image request failed/)
+    await assert.rejects(fetchPublicImage(`https://cdn.example/transient-${status}.png`, new AbortController().signal), /Image request failed/)
+  }
+  assert.equal(httpsCalls, 4)
+
+  t.mock.restoreAll()
+  clearPublicFetchCaches()
+  t.mock.method(dns, 'lookup', lookup)
+  let resetCalls = 0
+  t.mock.method(https, 'request', (_url, _options, _callback) => {
+    resetCalls++
+    const request = new EventEmitter()
+    request.end = () => queueMicrotask(() => request.emit('error', Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })))
+    return request
+  })
+  await assert.rejects(fetchPublicImage('https://cdn.example/reset.png', new AbortController().signal), /socket reset/)
+  await assert.rejects(fetchPublicImage('https://cdn.example/reset.png', new AbortController().signal), /socket reset/)
+  assert.equal(resetCalls, 2)
+
+  // Bounded to 128 deterministic entries (404).
+  t.mock.restoreAll()
+  clearPublicFetchCaches()
+  httpsCalls = 0
+  t.mock.method(dns, 'lookup', lookup)
+  t.mock.method(https, 'request', (_url, _options, callback) => {
+    httpsCalls++
+    const request = new EventEmitter()
+    request.end = () => queueMicrotask(() => callback(Object.assign(Readable.from([Buffer.from('nope')], { objectMode: false }), { statusCode: 404, headers: {} })))
+    return request
+  })
   for (let i = 0; i < 130; i++) {
     await assert.rejects(fetchPublicImage(`https://cdn.example/fail-${i}.png`, new AbortController().signal))
   }
   assert.equal(httpsCalls, 130)
+  await assert.rejects(fetchPublicImage('https://cdn.example/fail-2.png', new AbortController().signal))
+  assert.equal(httpsCalls, 130, 'non-evicted 404 remains negatively cached')
   await assert.rejects(fetchPublicImage('https://cdn.example/fail-0.png', new AbortController().signal))
   assert.equal(httpsCalls, 131, 'oldest negative entry evicted past 128')
+})
+
+test('reused keep-alive socket ECONNRESET or EPIPE before response retries once with agent: false without negative caching', async (t) => {
+  for (const code of ['ECONNRESET', 'EPIPE']) {
+    clearPublicFetchCaches()
+    const agents = []
+    t.mock.method(dns, 'lookup', lookup)
+    t.mock.method(https, 'request', (_url, options, callback) => {
+      agents.push(options.agent)
+      const request = new EventEmitter()
+      request.reusedSocket = agents.length === 1
+      request.end = () => queueMicrotask(() => {
+        if (agents.length === 1) {
+          request.emit('error', Object.assign(new Error(code), { code }))
+        } else {
+          callback(Object.assign(Readable.from([Buffer.from('body{}')], { objectMode: false }), { statusCode: 200, headers: { 'content-type': 'text/css' } }))
+        }
+      })
+      return request
+    })
+    const css = await fetchGoogleFontsStylesheet('https://fonts.googleapis.com/css2?family=Inter', new AbortController().signal)
+    assert.equal(css, 'body{}', code)
+    assert.equal(agents.length, 2, code)
+    assert.ok(agents[0] instanceof https.Agent, code)
+    assert.equal(agents[1], false, `${code} retry must use agent: false`)
+    t.mock.restoreAll()
+  }
+
+  // Only 1 retry is attempted when the fresh connection also resets, and the error is not negatively cached.
+  clearPublicFetchCaches()
+  let attempts = 0
+  t.mock.method(dns, 'lookup', lookup)
+  t.mock.method(https, 'request', () => {
+    attempts++
+    const request = new EventEmitter()
+    request.reusedSocket = true
+    request.end = () => queueMicrotask(() => request.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' })))
+    return request
+  })
+  await assert.rejects(fetchGoogleFontsStylesheet('https://fonts.googleapis.com/css2?family=Fail', new AbortController().signal), /reset/)
+  assert.equal(attempts, 2)
+  await assert.rejects(fetchGoogleFontsStylesheet('https://fonts.googleapis.com/css2?family=Fail', new AbortController().signal), /reset/)
+  assert.equal(attempts, 4)
 })
 
 test('already cancelled and slow DNS requests cannot open connections', async (t) => {

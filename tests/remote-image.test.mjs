@@ -176,6 +176,8 @@ test('a remote image loads as a data: URL typed by its bytes, without cookies or
   assert.equal(await loadRemoteImage('https://images.example.com/a.png'), PNG_URL)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].url, 'https://images.example.com/a.png')
+  assert.equal(requests[0].options.agent, false)
+  assert.equal(requests[0].options.headers['accept-encoding'], 'gzip')
   assert.equal(requests[0].options.headers.cookie, undefined)
   assert.equal(requests[0].options.headers.referer, undefined)
 })
@@ -192,6 +194,7 @@ test('loading refuses private destinations, plain http redirects, non-images, er
   for (const reply of [
     { statusCode: 200, headers: { 'content-type': 'image/png' }, chunks: [Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')] },
     { statusCode: 200, headers: { 'content-type': 'image/png' }, chunks: [Buffer.from('<!doctype html><script>alert(1)</script>')] },
+    { statusCode: 200, headers: { 'content-type': 'image/png', 'content-encoding': 'br' }, chunks: [PNG] },
     { statusCode: 404, headers: {}, chunks: [PNG] },
     { statusCode: 200, headers: { 'content-length': String(MAX_IMAGE_FETCH_BYTES + 1) }, chunks: [] },
     { statusCode: 200, headers: {}, chunks: [PNG, Buffer.alloc(MAX_IMAGE_FETCH_BYTES)] },
