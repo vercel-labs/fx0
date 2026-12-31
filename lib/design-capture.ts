@@ -183,7 +183,7 @@ export const DESIGN_CAPTURE_RELAY = `addEventListener('message',event=>{
   if(event.source===parent&&event.origin===location.origin&&data?.type===${JSON.stringify(CAPTURE_REQUEST)}&&typeof data.cid==='string'){
     holdUntil=Date.now()+${CAPTURE_TAB_MS};
     frame.contentWindow?.postMessage({type:'capture',cid:data.cid,full:data.full===true,...(typeof data.runtime==='string'?{runtime:data.runtime}:{})},'*');
-  }else if(event.source===frame.contentWindow&&data?.token===token&&data.type==='captured'&&typeof data.cid==='string'){
+  }else if(frame.contentWindow&&token&&event.source===frame.contentWindow&&data?.token===token&&data.type==='captured'&&typeof data.cid==='string'){
     holdUntil=0;
     const blobs=Array.isArray(data.blobs)?data.blobs.filter(blob=>blob instanceof Blob&&/^image\\/(jpeg|png|webp)$/.test(blob.type)):[];
     const error=typeof data.error==='string'?data.error:undefined;

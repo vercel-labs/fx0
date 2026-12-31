@@ -645,7 +645,7 @@ test('the artifact preview permits iframe origins but preserves opaque credentia
   // The design only asks to open a link; the wrapper passes the ask to the app on this
   // origin, which shows the address and opens it on the user's own click.
   assert.doesNotMatch(html, /window\.open/)
-  assert.match(html, /if\(event\.source!==frame\.contentWindow\|\|data\?\.token!==token\)return;/)
+  assert.match(html, /if\(!frame\.contentWindow\|\|!token\|\|event\.source!==frame\.contentWindow\|\|data\?\.token!==token\)return;/)
   assert.match(html, /parent\.postMessage\(\{type:'fx0-artifact-open',url:data\.url\},location\.origin\)/)
   assert.match(html, /navigator\.userActivation\?\.isActive!==false/)
   assert.doesNotMatch(html, /allow-popups/)
