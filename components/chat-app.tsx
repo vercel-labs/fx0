@@ -620,6 +620,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     const onAuthRequired = (event: Event) => {
       privateAccess.current = false
       authAllowed.current = false
+      draftReservation.current = null
       setPreviews([])
       setAuthStatus((event as CustomEvent<401 | 403>).detail)
     }
@@ -633,6 +634,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     authAllowed.current = false
     bootAbandoned.current = true
     pendingSend.current = false
+    draftReservation.current = null
     invalidateCached('fx0:')
     eventCache.current.clear()
     prefetches.current.clear()
@@ -1008,10 +1010,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         if (controller === stream) controller = null
         return
       }
-      const cursor = activeSession.current === sessionId ? eventDelivery.cursor : Math.min(after, eventDelivery.cursor)
+      const startCursor = eventDelivery.cursor
+      const cursor = activeSession.current === sessionId ? startCursor : Math.min(after, startCursor)
       after = cursor
       const openedAt = Date.now()
-      let sawData = false
+      let sawProgress = false
       let sawTransientError = false
       let failed = false
       try {
@@ -1022,13 +1025,16 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         if (!response.ok) throw new Error(`Chat stream failed with ${response.status}`)
         await readEventStream(response, (data) => {
           try {
-            const item = JSON.parse(data) as StreamItem
-            sawData = true
+            const parsed: unknown = JSON.parse(data)
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid event payload')
+            const item = parsed as StreamItem
             if (item.type === 'error' && item.seq == null) sawTransientError = true
-            lastActivity = Date.now()
+            if (item.type !== 'heartbeat') lastActivity = Date.now()
             ingest(sessionId, item, after)
+            if (eventDelivery.cursor > startCursor) sawProgress = true
             if (item.seq != null) after = Math.max(after, item.seq)
           } catch (error) {
+            sawTransientError = true
             console.error('[fx0] invalid chat event', { sessionId, error })
           }
         })
@@ -1043,17 +1049,19 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         return
       }
       let delay: number
-      if (!failed && !sawTransientError) {
-        rapidEmptyEofs = sawData || Date.now() - openedAt >= STREAM_RAPID_EOF_MS ? 0 : rapidEmptyEofs + 1
-        if (rapidEmptyEofs <= 1) {
-          failures = 0
+      if (!failed && !sawTransientError && (sawProgress || Date.now() - openedAt >= STREAM_RAPID_EOF_MS)) {
+        rapidEmptyEofs = 0
+        failures = 0
+        delay = 0
+      } else if (!failed && !sawTransientError) {
+        rapidEmptyEofs += 1
+        if (rapidEmptyEofs <= 1 && failures === 0) {
           delay = 0
         } else {
           failures += 1
           delay = streamBackoffMs(failures)
         }
       } else {
-        rapidEmptyEofs = 0
         failures += 1
         delay = streamBackoffMs(failures)
       }

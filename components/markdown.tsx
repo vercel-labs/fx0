@@ -5,9 +5,13 @@ import remarkGfm from 'remark-gfm'
 import { memo, useMemo } from 'react'
 
 const REMARK_PLUGINS = [remarkGfm]
-const REFERENCE_DEF_RE = /^ {0,3}\[[^\]]+\]:/m
-const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
+const REFERENCE_DEF_RE = /^ {0,3}\[(?:\\[\s\S]|[^\\[\]]){1,999}\]:/m
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
+const BLANK_LINE_RE = /^[ \t]*$/
+const HTML_BLOCK_RE = /^ {0,3}<[a-zA-Z!?/]/
+const INDENTED_FENCE_RE = /^ {1,3}(?:`{3,}|~{3,})/
+const CONTAINER_LINE_RE = /^ {0,3}(?:>|[*+-]|\d{1,9}[.)])/
 const INDENTED_RE = /^(?: {2,}|\t)/
 
 // Split on top-level blank lines outside fenced code blocks so streaming deltas
@@ -15,9 +19,10 @@ const INDENTED_RE = /^(?: {2,}|\t)/
 // reference definitions stay intact so cross-block lookups continue to resolve.
 export function splitMarkdownBlocks(source: string): string[] {
   if (!source) return []
-  if (REFERENCE_DEF_RE.test(source)) return [source]
+  if (source.includes(']:') && REFERENCE_DEF_RE.test(source)) return [source]
 
   const blocks: string[] = []
+  const lineBreak = /\r\n|\r|\n/g
   let blockStart = 0
   let hasContent = false
   let pendingSplit = -1
@@ -26,11 +31,11 @@ export function splitMarkdownBlocks(source: string): string[] {
   let pos = 0
 
   while (pos < source.length) {
-    const nl = source.indexOf('\n', pos)
-    const lineEnd = nl === -1 ? source.length : nl
-    const rawLine = source.slice(pos, lineEnd)
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    const nextPos = nl === -1 ? source.length : nl + 1
+    lineBreak.lastIndex = pos
+    const br = lineBreak.exec(source)
+    const lineEnd = br ? br.index : source.length
+    const line = source.slice(pos, lineEnd)
+    const nextPos = br ? lineEnd + br[0].length : source.length
 
     if (fenceLen > 0) {
       const close = FENCE_CLOSE_RE.exec(line)
@@ -38,9 +43,16 @@ export function splitMarkdownBlocks(source: string): string[] {
         fenceChar = ''
         fenceLen = 0
       }
-    } else if (line.trim().length === 0) {
+    } else if (BLANK_LINE_RE.test(line)) {
       if (pendingSplit === -1 && hasContent) pendingSplit = pos
     } else {
+      if (
+        HTML_BLOCK_RE.test(line)
+        || INDENTED_FENCE_RE.test(line)
+        || (CONTAINER_LINE_RE.test(line) && (line.includes('```') || line.includes('~~~')))
+      ) {
+        return [source]
+      }
       if (pendingSplit !== -1) {
         if (!INDENTED_RE.test(line)) {
           blocks.push(source.slice(blockStart, pendingSplit))
@@ -50,7 +62,8 @@ export function splitMarkdownBlocks(source: string): string[] {
       }
       hasContent = true
       const open = FENCE_OPEN_RE.exec(line)
-      if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      const info = open ? line.slice(open[0].length) : ''
+      if (open && !(open[1][0] === '`' && info.includes('`'))) {
         fenceChar = open[1][0]
         fenceLen = open[1].length
       }

@@ -88,14 +88,15 @@ export function saveGuestDraft(storage: DraftStorage, draft: GuestDraft, now = D
   try {
     storage.removeItem(GUEST_DRAFT_KEY)
     const submit = draft.submit ?? false
-    if (!Number.isFinite(now) || typeof submit !== 'boolean') return false
+    const expiresAt = now + GUEST_DRAFT_TTL
+    if (!Number.isFinite(now) || !Number.isFinite(expiresAt) || expiresAt <= now || typeof submit !== 'boolean') return false
     if (typeof draft.text !== 'string' || exceedsBytes(draft.text, TEXT_CAP)) return false
     const designMd = parseDesignMd(draft.designMd ?? null)
     if (designMd === undefined) return false
     const images = validateImages(draft.images, false)
     if (!images) return false
     const raw = JSON.stringify({
-      version: 2, expiresAt: now + GUEST_DRAFT_TTL, text: draft.text,
+      version: 2, expiresAt, text: draft.text,
       images, designMd, submit,
     })
     if (exceedsBytes(raw, GUEST_DRAFT_MAX_BYTES)) return false
