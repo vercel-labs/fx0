@@ -19,12 +19,34 @@ const TEXT_CAP = PROMPT_TEXT_MAX_BYTES
 const IMAGE_CAP = 3 * 1024 * 1024
 
 type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
-const byteLength = (text: string) => new TextEncoder().encode(text).byteLength
+type StoredImage = { data: string; mimeType: string; source?: ReturnType<typeof parseImageSource> }
+const encoder = new TextEncoder()
+const exceedsBytes = (text: string, limit: number) => text.length > limit || (text.length * 3 > limit && encoder.encode(text).byteLength > limit)
+const MIME_TYPE_RE = /^image\/[a-z0-9.+-]{1,64}$/
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 const exactKeys = (value: object, keys: string[]) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
+
+function validateImages(rawImages: unknown, strictKeys: boolean): StoredImage[] | null {
+  if (!Array.isArray(rawImages) || rawImages.length > 8) return null
+  let imageBytes = 0
+  const images: StoredImage[] = []
+  for (const image of rawImages) {
+    if (!image || typeof image !== 'object') return null
+    if (strictKeys && !(exactKeys(image, ['data', 'mimeType']) || exactKeys(image, ['data', 'mimeType', 'source']))) return null
+    const { data, mimeType, source: rawSource } = image as { data: unknown; mimeType: unknown; source?: unknown }
+    if (typeof data !== 'string' || typeof mimeType !== 'string' || !MIME_TYPE_RE.test(mimeType)) return null
+    if (!data || !BASE64_RE.test(data) || data.length % 4 !== 0) return null
+    imageBytes += data.length
+    if (imageBytes > IMAGE_CAP) return null
+    const source = parseImageSource(rawSource)
+    images.push(source ? { data, mimeType, source } : { data, mimeType })
+  }
+  return images
+}
 
 // Store only unsent input, never identity, tokens, session IDs or conversation history.
 export function parseGuestDraft(raw: string, now = Date.now()): GuestDraft | null {
-  if (raw.length > GUEST_DRAFT_MAX_BYTES || byteLength(raw) > GUEST_DRAFT_MAX_BYTES) return null
+  if (exceedsBytes(raw, GUEST_DRAFT_MAX_BYTES)) return null
   try {
     const value = JSON.parse(raw)
     if (!value || typeof value !== 'object' || !exactKeys(value, ['version', 'expiresAt', 'text', 'images', 'designMd', 'submit'])) return null
@@ -32,18 +54,12 @@ export function parseGuestDraft(raw: string, now = Date.now()): GuestDraft | nul
     const designMd = parseDesignMd(value.designMd)
     if (designMd === undefined) return null
     if (value.version !== 2 || !Number.isFinite(value.expiresAt) || value.expiresAt <= now || value.expiresAt > now + GUEST_DRAFT_TTL) return null
-    if (typeof value.text !== 'string' || byteLength(value.text) > TEXT_CAP || !Array.isArray(value.images) || value.images.length > 8) return null
-    let imageBytes = 0
-    const images: AttachedImage[] = []
-    for (const image of value.images) {
-      if (!image || typeof image !== 'object' || !(exactKeys(image, ['data', 'mimeType']) || exactKeys(image, ['data', 'mimeType', 'source']))) return null
-      if (typeof image.data !== 'string' || typeof image.mimeType !== 'string' || !/^image\/[a-z0-9.+-]{1,64}$/.test(image.mimeType)) return null
-      if (!image.data || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data) || image.data.length % 4 !== 0) return null
-      imageBytes += image.data.length
-      if (imageBytes > IMAGE_CAP) return null
-      const source = parseImageSource(image.source)
-      images.push({ data: image.data, mimeType: image.mimeType, preview: `data:${image.mimeType};base64,${image.data}`, ...(source ? { source } : {}) })
-    }
+    if (typeof value.text !== 'string' || exceedsBytes(value.text, TEXT_CAP)) return null
+    const stored = validateImages(value.images, true)
+    if (!stored) return null
+    const images: AttachedImage[] = stored.map(({ data, mimeType, source }) => ({
+      data, mimeType, preview: `data:${mimeType};base64,${data}`, ...(source ? { source } : {}),
+    }))
     return { text: value.text, images, designMd, submit: value.submit }
   } catch {
     return null
@@ -71,12 +87,18 @@ function parseDesignMd(value: unknown): DesignMdPick | null | undefined {
 export function saveGuestDraft(storage: DraftStorage, draft: GuestDraft, now = Date.now()): boolean {
   try {
     storage.removeItem(GUEST_DRAFT_KEY)
+    const submit = draft.submit ?? false
+    if (!Number.isFinite(now) || typeof submit !== 'boolean') return false
+    if (typeof draft.text !== 'string' || exceedsBytes(draft.text, TEXT_CAP)) return false
+    const designMd = parseDesignMd(draft.designMd ?? null)
+    if (designMd === undefined) return false
+    const images = validateImages(draft.images, false)
+    if (!images) return false
     const raw = JSON.stringify({
       version: 2, expiresAt: now + GUEST_DRAFT_TTL, text: draft.text,
-      images: draft.images.map(({ data, mimeType, source }) => ({ data, mimeType, source: parseImageSource(source) })),
-      designMd: draft.designMd ?? null, submit: draft.submit ?? false,
+      images, designMd, submit,
     })
-    if (!parseGuestDraft(raw, now)) return false
+    if (exceedsBytes(raw, GUEST_DRAFT_MAX_BYTES)) return false
     storage.setItem(GUEST_DRAFT_KEY, raw)
     return true
   } catch {

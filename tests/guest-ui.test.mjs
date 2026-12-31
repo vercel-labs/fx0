@@ -27,7 +27,6 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
 after(() => hooks.deregister())
 const { default: ChatApp } = await import(pathToFileURL(join(output, 'components/chat-app.js')).href)
 const { default: Composer } = await import(pathToFileURL(join(output, 'components/composer.js')).href)
-const { default: SignInDialog } = await import(pathToFileURL(join(output, 'components/sign-in-dialog.js')).href)
 const { default: Transcript } = await import(pathToFileURL(join(output, 'components/transcript.js')).href)
 const { default: PreviewPane } = await import(pathToFileURL(join(output, 'components/preview-pane.js')).href)
 const { compactTranscript } = await import(pathToFileURL(join(output, 'lib/transcript.js')).href)
@@ -159,7 +158,7 @@ function mount(t, ui, data = guestBoot, { booted = true } = {}) {
     account() { adopt(initial.account, account); tree = chat.render(initial); composerTree = composer.render(composerProps()); chat.flush() },
     boot() { boot(); tree = chat.render(initial); composerTree = composer.render(composerProps()); chat.flush() },
     render() { tree = chat.render(initial); composerTree = composer.render(composerProps()); return tree },
-    dialog() { return find(tree, (node) => node.type === SignInDialog).props },
+    dialog() { return find(tree, (node) => typeof node.props?.onSignIn === 'function' && 'reauthorize' in node.props)?.props ?? { open: false } },
     handle() { return composerProps().ref.current },
     send() { find(composerTree, (node) => node.props?.['aria-label'] === 'Send message').props.onClick({ detail: 0 }) },
     tree: () => tree,
@@ -1209,6 +1208,9 @@ test('oversized OAuth draft blocks navigation visibly rather than losing text or
   app.handle().restoreDraft(oversized)
   app.render()
   app.send()
+  app.render()
+  // Composer blocks sending past 256 KiB before opening the dialog; open it explicitly as a visitor clicking Sign in would.
+  find(app.tree(), (node) => node.type === Sidebar).props.onSignIn()
   app.render()
   const allowed = app.dialog().onSignIn()
   app.render()

@@ -24,17 +24,27 @@ import { focusPrompt } from '../lib/prompt-focus'
 import { signedInHintCookie, SIGNED_IN_HINT_COOKIE, SIGN_OUT_PENDING_COOKIE } from '../lib/session-cookies'
 import { cn } from '../lib/utils'
 import Composer, { type AttachedImage, type ComposerHandle, type PagePreference, type GenerationOptions } from './composer'
-import SignInDialog from './sign-in-dialog'
+import { IconShare } from './geist-icons'
+import { TooltipProvider } from './ui/tooltip'
 import { clearGuestDraft, saveGuestDraft, takeGuestDraft } from './guest-draft'
 import { invalidateCached } from './cached-fetch'
 import { imageThumbnail } from './image-thumbnail'
 import dynamic from 'next/dynamic.js'
 import type { LocalLogEntry } from './debug-panel'
 import NewChat from './new-chat'
+import { Button } from './ui/button'
 
-// Rarely opened and pulls in Sheet and Tabs; loaded on first open, not with the page.
+// Rarely opened and pulls in Dialog/Sheet/Tabs; loaded on first open, not with the page.
 const DebugPanel = dynamic(() => import('./debug-panel'), { ssr: false })
-import DesignExport from './design-export'
+const SignInDialog = dynamic(() => import('./sign-in-dialog'), { ssr: false })
+const DesignExport = dynamic(() => import('./design-export'), {
+  ssr: false,
+  loading: () => (
+    <Button variant="ghost" size="icon-sm" aria-label="copy, download or publish the design">
+      <IconShare size={16} />
+    </Button>
+  ),
+})
 import { Skeleton } from './ui/skeleton'
 import PreviewPane, { type PreviewSource } from './preview-pane'
 import { CapturePreviews, type CapturePreview } from './capture-preview'
@@ -50,7 +60,6 @@ import DesignCapture, {
 import { CAPTURE_ACK_DELAY_MS, CAPTURE_HIDDEN_GRACE_MS, CAPTURE_SPEC_DEBOUNCE_MS, captureWidth } from '../lib/capture-protocol'
 import Sidebar from './sidebar'
 import SidebarGestures, { type SidebarGestureControls } from './sidebar-gestures'
-import { Button } from './ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import SourceLink from './source-link'
 import {
@@ -73,6 +82,16 @@ import { compactTranscript, transcriptState, type SessionSnapshot } from '../lib
 import type { SessionInfo, SessionPage, SessionView, StreamItem } from '../lib/events'
 import { urlChat } from '../lib/session-id'
 import { TRIAL_MODEL } from '../lib/trial-policy'
+
+const DRAFT_RESERVATION_WAIT_MS = 500
+const STREAM_BACKOFF_BASE_MS = 1_000
+const STREAM_BACKOFF_MAX_MS = 30_000
+const STREAM_RAPID_EOF_MS = 1_000
+
+function streamBackoffMs(failures: number): number {
+  const base = Math.min(STREAM_BACKOFF_MAX_MS, STREAM_BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 5))
+  return Math.round(base * (0.5 + Math.random() * 0.5))
+}
 
 function newClientId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -462,6 +481,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const privateAccess = useRef(canAccessSession)
   privateAccess.current = canAccessSession
   const [signInOpen, setSignInOpen] = useState(false)
+  const [signInLoaded, setSignInLoaded] = useState(false)
+  const showSignIn = () => {
+    setSignInLoaded(true)
+    setSignInOpen(true)
+  }
   const [draftError, setDraftError] = useState('')
   const composerRef = useRef<ComposerHandle>(null)
   const restoredDraft = useRef(false)
@@ -492,7 +516,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     }
     signInSends.current = false
     setDraftError('')
-    setSignInOpen(true)
+    showSignIn()
   }
 
   // Vercel's consent screen grants every team at once, so the billing team is
@@ -557,7 +581,6 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false)
   // The session rail drags through SidebarGestures; this tracks the conversation pane.
   const [agentResizing, setAgentResizing] = useState(false)
-  const [clock, setClock] = useState(0)
   const [collapsed, setCollapsed] = useState<Record<Pane, boolean>>({ sidebar: false, agent: false })
   const [agentWidth, setAgentWidth] = useState(AGENT_WIDTH.default)
   const mainRef = useRef<HTMLElement>(null)
@@ -575,7 +598,9 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const eventCache = useRef(new Map<string, SessionSnapshot>())
   // Chats deleted from this tab; list refreshes in flight must not bring them back.
   const deletingSessions = useRef(new Set<string>())
-  const prefetches = useRef(new Map<string, Promise<SessionSnapshot>>())
+  const prefetches = useRef(new Map<string, { promise: Promise<SessionSnapshot>; pinned: boolean }>())
+  const promptStreams = useRef(new Map<string, Set<symbol>>())
+  const hasActivePromptStream = (id: string) => (promptStreams.current.get(id)?.size ?? 0) > 0
   const clientLog = useRef<LocalLogEntry[]>([])
   const serverInstance = useRef<string | null>(initialState.serverInstance)
   const activeSession = useRef('draft')
@@ -611,6 +636,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     invalidateCached('fx0:')
     eventCache.current.clear()
     prefetches.current.clear()
+    promptStreams.current.clear()
     clientLog.current = []
     setPreviews([])
     setEntries([])
@@ -674,7 +700,6 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       agent: document.cookie.includes('fx0-agent-collapsed=1'),
     })
     setPreviewChosen(isPreviewOpenFromSearch(window.location.search))
-    setClock(Date.now())
   }, [])
 
   useEffect(() => {
@@ -688,9 +713,6 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     sidebarWidthRef.current = nextSidebar
     agentWidthRef.current = nextAgent
     setAgentWidth(nextAgent)
-
-    const timer = setInterval(() => setClock(Date.now()), 60_000)
-    return () => clearInterval(timer)
   }, [])
 
   // The server already titled the first paint; this keeps up with client-side
@@ -747,17 +769,13 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   useEffect(() => {
     if (!canAccessSession) return
     let inFlight = false
-    let ready = false
     let cancelled = false
     let controller: AbortController | null = null
-    const readyTimer = setTimeout(() => {
-      ready = true
-    }, 1000)
     // Focus and visibilitychange both fire on a tab return; one refresh per 30s is
     // enough for titles and busy dots, which the live stream already updates.
     let lastRevalidated = Date.now()
     const revalidate = async () => {
-      if (!privateAccess.current || !ready || inFlight || document.visibilityState !== 'visible') return
+      if (!privateAccess.current || inFlight || document.visibilityState !== 'visible') return
       if (Date.now() - lastRevalidated < 30_000) return
       lastRevalidated = Date.now()
       inFlight = true
@@ -786,7 +804,6 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     return () => {
       cancelled = true
       controller?.abort()
-      clearTimeout(readyTimer)
       window.removeEventListener('focus', revalidate)
       document.removeEventListener('visibilitychange', onVisibility)
     }
@@ -971,6 +988,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   // nothing that happened meanwhile (another tab, another device) is missed, and an
   // idle open tab does not poll the journal.
   const chatStreamWake = useRef<() => void>(() => {})
+  const chatStreamResume = useRef<() => void>(() => {})
+  const chatStreamPause = useRef<() => void>(() => {})
   const turnLive = useRef(false)
   turnLive.current = activeTurnId != null || awaiting
   useEffect(() => {
@@ -980,11 +999,23 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     let controller: AbortController | null = null
     let retryTimer: ReturnType<typeof setTimeout> | undefined
     let lastActivity = Date.now()
+    let failures = 0
+    let rapidEmptyEofs = 0
     let disposed = false
     async function connect(stream: AbortController) {
       if (!privateAccess.current || stream.signal.aborted) return
+      if (hasActivePromptStream(sessionId)) {
+        if (controller === stream) controller = null
+        return
+      }
+      const cursor = activeSession.current === sessionId ? eventDelivery.cursor : Math.min(after, eventDelivery.cursor)
+      after = cursor
+      const openedAt = Date.now()
+      let sawData = false
+      let sawTransientError = false
+      let failed = false
       try {
-        const response = await fetchUi(`/api/events?session=${encodeURIComponent(sessionId)}&after=${Math.min(after, eventDelivery.cursor)}`, {
+        const response = await fetchUi(`/api/events?session=${encodeURIComponent(sessionId)}&after=${cursor}`, {
           signal: stream.signal,
           headers: { accept: 'text/event-stream' },
         })
@@ -992,6 +1023,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         await readEventStream(response, (data) => {
           try {
             const item = JSON.parse(data) as StreamItem
+            sawData = true
+            if (item.type === 'error' && item.seq == null) sawTransientError = true
             lastActivity = Date.now()
             ingest(sessionId, item, after)
             if (item.seq != null) after = Math.max(after, item.seq)
@@ -1001,27 +1034,62 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         })
       } catch (error) {
         if (stream.signal.aborted || error instanceof AuthRouteError) return
+        failed = true
         console.error('[fx0] chat stream disconnected', { sessionId, error })
       }
-      if (!stream.signal.aborted) retryTimer = setTimeout(() => { if (controller === stream) void connect(stream) }, 1000)
+      if (stream.signal.aborted || controller !== stream) return
+      if (hasActivePromptStream(sessionId)) {
+        controller = null
+        return
+      }
+      let delay: number
+      if (!failed && !sawTransientError) {
+        rapidEmptyEofs = sawData || Date.now() - openedAt >= STREAM_RAPID_EOF_MS ? 0 : rapidEmptyEofs + 1
+        if (rapidEmptyEofs <= 1) {
+          failures = 0
+          delay = 0
+        } else {
+          failures += 1
+          delay = streamBackoffMs(failures)
+        }
+      } else {
+        rapidEmptyEofs = 0
+        failures += 1
+        delay = streamBackoffMs(failures)
+      }
+      retryTimer = setTimeout(() => {
+        if (controller === stream && !hasActivePromptStream(sessionId)) void connect(stream)
+      }, delay)
     }
-    const open = () => {
+    const open = (defer = false) => {
       lastActivity = Date.now()
-      if (disposed || controller || document.visibilityState !== 'visible') return
-      controller = new AbortController()
-      void connect(controller)
+      if (disposed || controller || document.visibilityState !== 'visible' || hasActivePromptStream(sessionId)) return
+      failures = 0
+      rapidEmptyEofs = 0
+      const stream = new AbortController()
+      controller = stream
+      if (defer) {
+        retryTimer = setTimeout(() => {
+          if (controller === stream && !hasActivePromptStream(sessionId)) void connect(stream)
+        }, 0)
+      } else {
+        void connect(stream)
+      }
     }
     const close = () => {
       controller?.abort()
       controller = null
       clearTimeout(retryTimer)
+      retryTimer = undefined
     }
     const idleCheck = setInterval(() => {
       if (controller && !turnLive.current && Date.now() - lastActivity > IDLE_MS) close()
     }, 5_000)
     const onVisibility = () => (document.visibilityState === 'visible' ? open() : close())
     document.addEventListener('visibilitychange', onVisibility)
-    chatStreamWake.current = open
+    chatStreamWake.current = () => open(false)
+    chatStreamResume.current = () => open(true)
+    chatStreamPause.current = close
     open()
     return () => {
       disposed = true
@@ -1029,6 +1097,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       clearInterval(idleCheck)
       document.removeEventListener('visibilitychange', onVisibility)
       chatStreamWake.current = () => {}
+      chatStreamResume.current = () => {}
+      chatStreamPause.current = () => {}
     }
   }, [sessionId, streamStartSeq, ingest, canAccessSession, eventDelivery])
 
@@ -1116,13 +1186,26 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
 
   // Opening an owned chat needs an identity; both guests and signed-in viewers
   // can return to an older design from the new-chat draft.
-  function loadSession(id: string): Promise<SessionSnapshot> {
+  function loadSession(id: string, signal?: AbortSignal): Promise<SessionSnapshot> {
     if (!hasIdentity || authBlocked || id === 'draft') return Promise.reject(new Error('No reserved session.'))
     const cached = eventCache.current.get(id)
     if (cached) return Promise.resolve(cached)
     const pending = prefetches.current.get(id)
-    if (pending) return pending
-    const request = fetchUi(`/api/session?session=${encodeURIComponent(id)}`)
+    if (pending) {
+      if (!signal) pending.pinned = true
+      return pending.promise
+    }
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    const controller = new AbortController()
+    const entry: { promise: Promise<SessionSnapshot>; pinned: boolean } = {
+      promise: undefined as unknown as Promise<SessionSnapshot>,
+      pinned: !signal,
+    }
+    const onAbort = () => {
+      if (!entry.pinned && switchTarget.current !== id) controller.abort(signal?.reason)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    entry.promise = fetchUi(`/api/session?session=${encodeURIComponent(id)}`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(`session failed: ${response.status}`)
         const snapshot = (await response.json()) as SessionSnapshot
@@ -1130,13 +1213,18 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         cacheSession(id, snapshot)
         return snapshot
       })
-      .finally(() => prefetches.current.delete(id))
-    prefetches.current.set(id, request)
-    return request
+      .finally(() => {
+        signal?.removeEventListener('abort', onAbort)
+        if (prefetches.current.get(id) === entry) prefetches.current.delete(id)
+      })
+    prefetches.current.set(id, entry)
+    return entry.promise
   }
 
-  function prefetchSession(id: string) {
-    if (hasIdentity && !authBlocked && id !== 'draft' && id !== sessionId) void loadSession(id).catch(() => {})
+  function prefetchSession(id: string, signal?: AbortSignal) {
+    if (hasIdentity && !authBlocked && id !== 'draft' && id !== activeSession.current) {
+      return loadSession(id, signal).catch(() => {})
+    }
   }
 
   // Once per page, when the app is idle after the history arrives, the most recent chats
@@ -1218,6 +1306,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     const state = transcriptState(snapshot.transcript)
     cacheSession(id, snapshot)
     activeSession.current = id
+    promptStreams.current.clear()
     eventDelivery.reset(state.lastSeq, state.view.artifactRevision)
     // Joined follow-up message IDs can exceed the active turn's ID. Only
     // earlier IDs may fence drafts while that turn is still running.
@@ -1269,7 +1358,6 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const adoptBoot = useCallback((data: ChatBoot) => {
     if (bootAbandoned.current) return
     document.documentElement.classList.remove('chat-url')
-    setClock(data.now)
     if (data.sessionId !== 'draft') showSession(data.sessionId, data.snapshot, data.now)
     if (data.missing) {
       const url = new URL(window.location.href)
@@ -1349,6 +1437,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setChatMenuOpen(false)
     setSessionId('draft')
     activeSession.current = 'draft'
+    promptStreams.current.clear()
     currentView.current = DEFAULT_VIEW
     // A draft is a chat with no events. Reset the per-chat stream state the way
     // switchSession does; otherwise the reserved chat's events (numbered from 1)
@@ -1478,7 +1567,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       composerRef.current?.restoreDraft({ text: value, images })
       signInSends.current = true
       setDraftError('')
-      setSignInOpen(true)
+      showSignIn()
       return false
     }
     if (preparingPromptRef.current || switchingTo) return false
@@ -1529,7 +1618,19 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       firstGeneration ??= composerRef.current?.getGeneration() ?? initialGeneration
       const pending = draftReservation.current
       draftReservation.current = null
-      reservedId = pending ? await pending : null
+      if (pending) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        reservedId = await Promise.race([
+          pending,
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), DRAFT_RESERVATION_WAIT_MS) }),
+        ])
+        clearTimeout(timer)
+        if (!reservedId) {
+          void pending.then((id) => {
+            if (id && !draftReservation.current && !signedOut.current) draftReservation.current = Promise.resolve(id)
+          })
+        }
+      }
     }
     console.info('[fx0] prompt submit', {
       sessionId: targetSession,
@@ -1543,6 +1644,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     let sawTurnStart = false
     let promptAdmitted = false
     let watchdog: ReturnType<typeof setInterval> | null = null
+    let promptStreamToken: symbol | null = null
+    let promptStreamSession = ''
 
     const markDeliveryFailed = (message: string) => {
       setEntries((current) => [
@@ -1616,7 +1719,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
           setEntries((current) => current.filter((entry) => entry.type !== 'user' || entry.clientId !== clientId))
           signInSends.current = true
           setDraftError('')
-          setSignInOpen(true)
+          showSignIn()
           return
         }
         // A refused size, rate or verification check is the user's to act on: show its own words.
@@ -1652,13 +1755,27 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         acceptedUser,
       ))
       if (!response.body) throw new Error('the accepted message stream is unavailable')
+      if (activeSession.current === targetSession) {
+        promptStreamToken = Symbol('prompt-stream')
+        promptStreamSession = targetSession
+        let activeTokens = promptStreams.current.get(targetSession)
+        if (!activeTokens) {
+          activeTokens = new Set()
+          promptStreams.current.set(targetSession, activeTokens)
+        }
+        activeTokens.add(promptStreamToken)
+        chatStreamPause.current()
+      }
       let responseSeq = afterSeq
       await readEventStream(response, (data) => {
         const parsed = JSON.parse(data) as StreamItem
         // Heartbeats prove the function is alive; they must not reset the
         // watchdog — a turn can hang on the model while heartbeats flow.
         if (parsed.type !== 'heartbeat') lastEventAt = Date.now()
-        if (parsed.type === 'turn_start') sawTurnStart = true
+        if (parsed.type === 'turn_start') {
+          sawTurnStart = true
+          if (watchdog) { clearInterval(watchdog); watchdog = null }
+        }
         if (parsed.type !== 'text' && parsed.type !== 'reasoning' && parsed.type !== 'heartbeat') {
           console.info('[fx0] prompt event', {
             sessionId: targetSession,
@@ -1676,7 +1793,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       if (signedOut.current) return
       if (error instanceof AuthRouteError) {
         composerRef.current?.restoreDraft({ text: value, images })
-        setSignInOpen(true)
+        showSignIn()
         setEntries((current) => current.map((entry) =>
           entry.type === 'user' && entry.clientId === clientId ? { ...entry, pending: false, failed: true } : entry,
         ))
@@ -1695,6 +1812,14 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       if (firstGeneration) {
         preparingPromptRef.current = false
         setPreparingPrompt(false)
+      }
+      if (promptStreamToken) {
+        const activeTokens = promptStreams.current.get(promptStreamSession)
+        const removed = activeTokens?.delete(promptStreamToken) ?? false
+        if (activeTokens && activeTokens.size === 0) promptStreams.current.delete(promptStreamSession)
+        if (removed && !hasActivePromptStream(promptStreamSession) && activeSession.current === promptStreamSession) {
+          chatStreamResume.current()
+        }
       }
       console.info('[fx0] prompt stream closed', { sessionId: targetSession, clientId, sawTurnStart })
       if (watchdog) clearInterval(watchdog)
@@ -1935,10 +2060,17 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setPreviewVisibility(true)
   }, [previewSource.revision, sessionId])
 
-  const latestAssistantText = [...entries]
-    .reverse()
-    .find((entry) => entry.type === 'text')
-    ?.text?.trim()
+  const showMobilePreviewActivity = !wide && previewOpen && Boolean(activityText)
+  const showThreadActivity = Boolean(activityText) && !showMobilePreviewActivity
+  let latestAssistantText: string | undefined
+  if (showMobilePreviewActivity) {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].type === 'text') {
+        latestAssistantText = entries[i].text?.trim()
+        break
+      }
+    }
+  }
 
   const announcement = interactionNotice?.text ?? activityText
   // Only the chat on screen can end its activity: leaving one mid-turn keeps its start.
@@ -1951,8 +2083,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
 
   const liveChat = useMemo<ChatBoot>(() => ({
     sessionId, snapshot: { transcript: { version: 1, entries, view: { artifactRevision: previewSource.revision }, activeTurnId, activeTurnStartedAt: turnStartedAt, startedTurns: [...startedTurns], lastSeq: streamStartSeq, serverInstance: null }, summary: null },
-    now: clock, missing: false,
-  }), [sessionId, entries, previewSource.revision, activeTurnId, turnStartedAt, startedTurns, streamStartSeq, clock])
+    now: 0, missing: false,
+  }), [sessionId, entries, previewSource.revision, activeTurnId, turnStartedAt, startedTurns, streamStartSeq])
   const region = (render: (view: ChatBoot) => ReactNode) => (
     <Suspense fallback={render(liveChat)}>
       <BootRegion boot={boot} live={chatReady ? liveChat : undefined}>{render}</BootRegion>
@@ -1972,7 +2104,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
             loading={loading}
             activeId={switchingTo ?? sessionId}
             loadingId={switchingTo}
-            now={view.now ?? clock}
+            now={view.now}
             onPrefetch={prefetchSession}
             onSelect={(id) => {
               setMobileSidebarOpen(false)
@@ -2001,6 +2133,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   )
 
   return (
+    <TooltipProvider>
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
       <Suspense fallback={null}><BootLoader boot={account} onBoot={adoptAccount} /></Suspense>
       <Suspense fallback={null}><BootLoader boot={sidebar} onBoot={adoptSidebar} /></Suspense>
@@ -2055,13 +2188,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         <section
           aria-label="conversation"
           className={`contents min-w-0 flex-1 flex-col bg-background lg:flex ${
-            previewOpen
-              ? `lg:w-[var(--agent-width)] lg:flex-none lg:overflow-hidden ${
-                  agentResizing
-                    ? ''
-                    : 'lg:transition-[width] lg:duration-200 lg:ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:lg:transition-none'
-                }`
-              : ''
+            previewOpen ? 'lg:w-[var(--agent-width)] lg:flex-none lg:overflow-hidden' : ''
           }`}
         >
           {/* Below md the sidebar is a drawer, so the brand needs its own bar. */}
@@ -2258,11 +2385,11 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 </CapturePreviews>
               ))}
 
-              {activityText && <ActivityLine label={activityText} startedAt={activityStartedAt} />}
+              {showThreadActivity && <ActivityLine label={activityText} startedAt={activityStartedAt} />}
             </div>
           </div>
 
-          {previewOpen && activityText && (
+          {showMobilePreviewActivity && (
             <div className="order-2 shrink-0 border-b border-border px-4 py-2 lg:hidden">
               <ActivityLine label={activityText} startedAt={activityStartedAt} />
               {latestAssistantText && (
@@ -2383,13 +2510,15 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       <span role="status" aria-live="polite" className="sr-only">
         {announcement}
       </span>
-      <SignInDialog
-        open={signInOpen}
-        reauthorize={authStatus === 403}
-        onOpenChange={setSignInOpen}
-        onSignIn={() => prepareSignIn(signInSends.current)}
-        error={draftError}
-      />
+      {signInLoaded && (
+        <SignInDialog
+          open={signInOpen}
+          reauthorize={authStatus === 403}
+          onOpenChange={setSignInOpen}
+          onSignIn={() => prepareSignIn(signInSends.current)}
+          error={draftError}
+        />
+      )}
       {debugOpen && canAccessSession && <DebugPanel
         open
         sessionId={sessionId}
@@ -2401,5 +2530,6 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         }}
       />}
     </div>
+    </TooltipProvider>
   )
 }
