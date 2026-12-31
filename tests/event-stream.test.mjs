@@ -9,7 +9,7 @@ const dataUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`
 const fakes = {
   './journal': dataUrl(`export const localEvents = globalThis.__fx0EventStream.localEvents
 export const readEvents = async () => { const fake = globalThis.__fx0EventStream; fake.reads += 1; return fake.read ? fake.read() : [] }`),
-  './draft-store': dataUrl('export const readDraft = async () => globalThis.__fx0EventStream.readDraft?.() ?? null'),
+  './draft-store': dataUrl('export const readDraft = async (...args) => globalThis.__fx0EventStream.readDraft?.(...args) ?? null'),
   './session': dataUrl('export const log = (session, event, detail) => globalThis.__fx0EventStream.logs.push({ session, event, ...detail }); export const registry = () => new Map()'),
 }
 registerHooks({ resolve(specifier, context, next) {
@@ -18,10 +18,11 @@ registerHooks({ resolve(specifier, context, next) {
 } })
 const { createSessionEventStream } = await import('../lib/event-stream.ts')
 
-test('a stream with a lifetime ends cleanly on its own and stops reading and listening', async () => {
+test('a stream with a lifetime emits a rotate comment before ending and stops reading and listening', async () => {
   const started = Date.now()
   const reader = createSessionEventStream('chat-a', { maxLifetimeMs: 80 }).getReader()
   assert.equal(fake.localEvents.listenerCount('chat-a'), 1)
+  assert.deepEqual(await reader.read(), { value: ': rotate\n\n', done: false })
   const { done } = await reader.read()
   assert.equal(done, true)
   assert.ok(Date.now() - started >= 70)
@@ -214,4 +215,47 @@ test('aborting the request signal closes the stream and detaches listeners', asy
   controller.abort()
   assert.equal((await reader.read()).done, true)
   assert.equal(fake.localEvents.listenerCount('chat-abort'), 0)
+})
+
+test('contiguous local live draft deltas deliver without calling readDraft and advance the cursor', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const seenCursors = []
+  let resolveInitialDraft
+  fake.read = () => []
+  fake.readDraft = (_id, cursor) => {
+    seenCursors.push(cursor)
+    if (seenCursors.length === 1) return new Promise((resolve) => { resolveInitialDraft = resolve })
+    return null
+  }
+  t.after(() => { fake.read = null; fake.readDraft = null })
+  const reader = createSessionEventStream('chat-live-draft').getReader()
+  t.after(() => reader.cancel())
+  await new Promise(setImmediate)
+  assert.equal(seenCursors.length, 1)
+
+  const first = { type: 'design_draft', draftId: 'a:1', draftRevision: 1, turnId: 1, artifactRevision: 0, draftClosed: false, draftPublished: false, draftOffset: 0, delta: '<body>' }
+  const second = { ...first, draftOffset: 6, delta: 'hi' }
+  fake.localEvents.emit('chat-live-draft:live', first)
+  fake.localEvents.emit('chat-live-draft:live', second)
+  assert.equal(seenCursors.length, 1, 'no extra readDraft for contiguous local draft chunks')
+  assert.equal((await reader.read()).value, `id: \ndata: ${JSON.stringify(first)}\n\n`)
+  assert.equal((await reader.read()).value, `id: \ndata: ${JSON.stringify(second)}\n\n`)
+
+  // A stale in-flight readDraft behind the live cursor is ignored; a duplicate live chunk is also skipped.
+  resolveInitialDraft({ cursor: { id: 'a:1', count: 1, closed: false, revision: 1, turnId: 1, base: 0 }, item: first })
+  await new Promise(setImmediate)
+  fake.localEvents.emit('chat-live-draft:live', second)
+  assert.equal(seenCursors.length, 1)
+
+  // Next active poll passes the advanced cursor (count = 2).
+  t.mock.timers.tick(100)
+  await new Promise(setImmediate)
+  assert.deepEqual(seenCursors[1], { id: 'a:1', count: 2, closed: false, revision: 1, turnId: 1, base: 0 })
+
+  // A non-contiguous delta or empty notification still falls back to readDraft (single-flight).
+  fake.localEvents.emit('chat-live-draft:live', { ...first, draftOffset: 50, delta: 'gap' })
+  assert.equal(seenCursors.length, 3)
+  await new Promise(setImmediate)
+  fake.localEvents.emit('chat-live-draft:live', { type: 'design_draft' })
+  assert.equal(seenCursors.length, 4)
 })
