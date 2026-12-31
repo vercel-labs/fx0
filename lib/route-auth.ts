@@ -40,47 +40,50 @@ function routeFailure(error: unknown): Response {
   })
 }
 
-// Coalesce concurrent read-only ownership checks for the same (owner, chat) pair
-// (e.g. parallel /api/artifact-image requests) without caching across requests.
-const ownerChecks = new Map<string, Promise<void>>()
-// Guests have no gatewaySession to bind onto a runtime, so cache verified guest
-// ownership briefly per SessionState in registry() for GET/HEAD only. Entries use
-// a fixed TTL (never extended on hit), disappear when the runtime leaves registry(),
-// and are invalidated on delete, claim, or signed-in binding.
-const GUEST_OWNER_TTL_MS = 30_000
-const guestOwners = new WeakMap<SessionState, { userId: string; expiresAt: number }>()
-let ownerEpoch = 0
+// Coalesce concurrent read-only ownership checks for signed-in (immutable-owner)
+// (owner, chat) pairs (e.g. parallel /api/artifact-image requests) without caching
+// across requests. Stored on globalThis so same-process app-page and app-route
+// module instances share invalidation state.
+interface OwnerState { checks: Map<string, Promise<void>>; epoch: number }
+function ownerState(): OwnerState {
+  const g = globalThis as unknown as { __fx0OwnerState?: OwnerState }
+  return g.__fx0OwnerState ??= { checks: new Map(), epoch: 0 }
+}
 
 export function forgetSessionOwner(sessionId: string): void {
-  ownerEpoch++
-  const host = registry().get(sessionId)
-  if (host) guestOwners.delete(host)
+  const state = ownerState()
+  state.epoch++
+  const sessions = registry()
+  const host = sessions.get(sessionId)
+  if (host) {
+    host.gatewaySession = null
+    sessions.delete(sessionId)
+  }
   const suffix = `\0${sessionId}`
-  for (const key of ownerChecks.keys()) {
-    if (key.endsWith(suffix)) ownerChecks.delete(key)
+  for (const key of state.checks.keys()) {
+    if (key.endsWith(suffix)) state.checks.delete(key)
   }
 }
 
 export function forgetGuestOwner(guestId: string): void {
-  ownerEpoch++
-  for (const host of registry().values()) {
-    if (guestOwners.get(host)?.userId === guestId) guestOwners.delete(host)
-  }
+  const state = ownerState()
+  state.epoch++
   const prefix = `${guestId}\0`
-  for (const key of ownerChecks.keys()) {
-    if (key.startsWith(prefix)) ownerChecks.delete(key)
+  for (const key of state.checks.keys()) {
+    if (key.startsWith(prefix)) state.checks.delete(key)
   }
 }
 
 function checkSessionOwner(userId: string, sessionId: string): Promise<void> {
+  const { checks } = ownerState()
   const key = `${userId}\0${sessionId}`
-  const active = ownerChecks.get(key)
+  const active = checks.get(key)
   if (active) return active
-  if (ownerChecks.size >= 1024) return assertSessionOwner(userId, sessionId)
+  if (checks.size >= 1024) return assertSessionOwner(userId, sessionId)
   const pending = assertSessionOwner(userId, sessionId).finally(() => {
-    if (ownerChecks.get(key) === pending) ownerChecks.delete(key)
+    if (checks.get(key) === pending) checks.delete(key)
   })
-  ownerChecks.set(key, pending)
+  checks.set(key, pending)
   return pending
 }
 
@@ -146,28 +149,18 @@ async function ownedSession(request: Request, context: ChatRouteContext, submitt
   // already bound to this user skips the Neon round trip. Anyone else, or a cold
   // runtime, still gets the authoritative query.
   const session = context.session
+  const isGuest = 'kind' in session
   const readOnly = request.method === 'GET' || request.method === 'HEAD'
   const existing = registry().get(id)
-  const now = Date.now()
-  let ownerKnown = false
-  if ('kind' in session) {
-    const cached = existing && !existing.gatewaySession ? guestOwners.get(existing) : undefined
-    if (cached && cached.expiresAt <= now) guestOwners.delete(existing!)
-    else if (readOnly && cached?.userId === context.user.id) ownerKnown = true
-  } else {
-    ownerKnown = existing?.gatewaySession?.userId === context.user.id
+  const ownerKnown = !isGuest && existing?.gatewaySession?.userId === context.user.id
+  if (!ownerKnown) {
+    const state = ownerState()
+    const epoch = state.epoch
+    await (!isGuest && readOnly ? checkSessionOwner(context.user.id, id) : assertSessionOwner(context.user.id, id))
+    if (state.epoch !== epoch) await assertSessionOwner(context.user.id, id)
   }
-  const epoch = ownerEpoch
-  if (!ownerKnown) await (readOnly ? checkSessionOwner(context.user.id, id) : assertSessionOwner(context.user.id, id))
   const host = getSession(id)
-  if ('kind' in session) {
-    if (!ownerKnown && ownerEpoch === epoch && !host.gatewaySession) {
-      guestOwners.set(host, { userId: context.user.id, expiresAt: Date.now() + GUEST_OWNER_TTL_MS })
-    }
-  } else {
-    guestOwners.delete(host)
-    bindGatewaySession(host, session, { submitter })
-  }
+  if (!isGuest) bindGatewaySession(host, session, { submitter })
   return { ...context, id, host, created: false }
 }
 
@@ -186,13 +179,9 @@ export function withPromptRoute(body: (request: Request, context: PromptRouteCon
     }
     const team = 'kind' in context.session ? null : await resolveGrantedTeam(context.session)
     return body(request, { ...context, existing: null, activate: async () => {
-      const epoch = ownerEpoch
       const id = team ? await reserveNewSession(context.user, team.teamId) : await reserveNewGuestSession(context.user)
       const host = getSession(id)
       if (!('kind' in context.session)) bindGatewaySession(host, context.session, { submitter: true })
-      else if (ownerEpoch === epoch && !host.gatewaySession) {
-        guestOwners.set(host, { userId: context.user.id, expiresAt: Date.now() + GUEST_OWNER_TTL_MS })
-      }
       return { ...context, id, host, created: true }
     } })
   }, { createGuest: true })

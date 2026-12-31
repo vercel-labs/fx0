@@ -36,7 +36,6 @@ import {
   QUESTION_WAIT_MS,
   readArtifactRevision,
   readDesignArtifact,
-  readDesignAssets,
   readDesignMd,
   readEvents,
   readSession,
@@ -552,14 +551,7 @@ export async function deleteDesignSession(host: SessionState): Promise<boolean> 
         }).catch(() => { cleanupLost = true })
       }, 30_000)
       await host.emitTail
-      const [renewed, assets] = await Promise.all([
-        renewSessionCleanup(host.id, token),
-        // Checked after the deleting tombstone is set and before finishSessionCleanup
-        // removes the manifest: concurrent uploads fail recordDesignAssets and roll
-        // back their own files, and a failed read falls through to deleteDesignAssets.
-        readDesignAssets(host.id).catch(() => null),
-      ])
-      if (cleanupLost || !renewed) return false
+      if (cleanupLost || !await renewSessionCleanup(host.id, token)) return false
       // libfx keeps the conversation in its World, which expires idle runs; fx0
       // drops its own records, its credential and the session mapping.
       if (!await finishSessionCleanup(host.id, token, stored?.libfxSessionId ?? null)) return false
@@ -567,9 +559,7 @@ export async function deleteDesignSession(host: SessionState): Promise<boolean> 
       await dropChatCredential(host.id)
       // The manifest went with the Redis keys, so no image is served from here on;
       // removing the files themselves is best effort and never fails the deletion.
-      if (assets?.size !== 0) {
-        await deleteDesignAssets(host.id).catch((error) => log(host.id, 'assets:delete-failed', { error: errorText(error) }))
-      }
+      await deleteDesignAssets(host.id).catch((error) => log(host.id, 'assets:delete-failed', { error: errorText(error) }))
     }
     host.gatewaySession = null
     host.toolOutputs.clear()

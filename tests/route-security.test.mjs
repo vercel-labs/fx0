@@ -1375,7 +1375,7 @@ test('concurrent read-only ownership checks coalesce and default Neon queries ca
   assert.ok(s.queryOptions[0]?.fetchOptions?.signal instanceof AbortSignal)
 })
 
-test('guest owner cache serves GET/HEAD within TTL, bypasses mutations, and invalidates on delete or claim', async () => {
+test('guest ownership checks always hit authoritative Neon without caching or coalescing', async () => {
   const guest = { kind: 'guest', userId: `guest:${'c'.repeat(32)}`, loginId: 'c'.repeat(32), loginAt: 1000, expiresAt: Date.now() + 86_400_000 }
   const other = { kind: 'guest', userId: `guest:${'d'.repeat(32)}`, loginId: 'd'.repeat(32), loginAt: 1000, expiresAt: Date.now() + 86_400_000 }
   const s = reset({ session: null, guest, registryBacked: true, owners: new Map([[own, guest.userId]]) })
@@ -1383,34 +1383,96 @@ test('guest owner cache serves GET/HEAD within TTL, bypasses mutations, and inva
   assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 200)
   assert.equal(ownerSelects(), 1)
   assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 200)
-  assert.equal(ownerSelects(), 1, 'second GET hits guest owner cache')
+  assert.equal(ownerSelects(), 2, 'second guest GET must not hit a local cache')
 
-  // Another guest is never authorized by the cached entry and gets 404.
+  // Concurrent guest GETs must not coalesce on ownerChecks either.
+  const baseQuery = s.query
+  let arrived = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  s.query = async (text, values) => {
+    if (text.startsWith('SELECT user_id')) {
+      arrived++
+      await gate
+    }
+    return baseQuery(text, values)
+  }
+  const pending = Promise.all(Array.from({ length: 3 }, () => routes.model.GET(request('model', 'GET', own))))
+  for (let i = 0; i < 20 && arrived < 3; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+  release()
+  const responses = await pending
+  s.query = baseQuery
+  assert.ok(responses.every((response) => response.status === 200))
+  assert.equal(arrived, 3, 'concurrent guest GETs must each query Neon')
+  assert.equal(ownerSelects(), 5)
+
+  // Another guest, post-claim, and post-delete are all denied immediately.
   s.guest = other
   assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 404)
-  assert.equal(ownerSelects(), 2)
   s.guest = guest
-
-  // Mutating requests always bypass the guest cache and re-query Neon.
-  assert.equal((await routes.cancel.POST(request('cancel', 'POST', own))).status, 200)
-  assert.equal(ownerSelects(), 3)
-
-  // Claiming invalidates cached guest ownership immediately on this instance.
-  s.session = session()
-  assert.equal((await routes.sessions.GET(request('sessions', 'GET', null))).status, 200)
   s.owners.set(own, 'user_a')
-  s.session = null
-  s.guest = guest
   assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 404)
-  assert.equal(ownerSelects(), 4)
-
-  // Deleting also invalidates cached guest ownership.
   s.owners.set(own, guest.userId)
-  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 200)
-  assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 200)
-  assert.equal(ownerSelects(), 5)
   assert.equal((await routes.session.DELETE(request('session', 'DELETE', own))).status, 200)
   assert.equal((await routes.model.GET(request('model', 'GET', own))).status, 404)
+})
+
+test('forgetSessionOwner shares globalThis state, evicts registry, and forces in-flight GET re-verification', async () => {
+  const s = reset({ registryBacked: true })
+  const baseQuery = s.query
+  const staleHost = { id: own, gatewaySession: s.session }
+  s.registry = new Map([[own, staleHost]])
+  const epochBefore = globalThis.__fx0OwnerState.epoch
+  policy.forgetSessionOwner(own)
+  assert.equal(globalThis.__fx0OwnerState.epoch, epochBefore + 1)
+  assert.equal(staleHost.gatewaySession, null)
+  assert.equal(s.registry.has(own), false)
+
+  // An in-flight signed-in GET whose check resolves after a concurrent invalidation
+  // must re-verify authoritatively and avoid repopulating registry().
+  let selectCalls = 0
+  let firstEntered
+  const entered = new Promise((resolve) => { firstEntered = resolve })
+  let releaseFirst
+  const gate = new Promise((resolve) => { releaseFirst = resolve })
+  s.query = async (text, values) => {
+    if (text.startsWith('SELECT user_id')) {
+      selectCalls++
+      if (selectCalls === 1) {
+        firstEntered()
+        await gate
+        return [{ user_id: 'user_a', billing_team_id: 'team_a' }]
+      }
+    }
+    return baseQuery(text, values)
+  }
+  const inFlight = routes.model.GET(request('model', 'GET', own))
+  await entered
+  s.owners.delete(own)
+  policy.forgetSessionOwner(own)
+  releaseFirst()
+  assert.equal((await inFlight).status, 404)
+  assert.equal(selectCalls, 2)
+  assert.equal(s.registry.has(own), false)
+
+  // DELETE brackets removeOwnedSession with forgetSessionOwner even when it throws.
+  s.owners.set(own, 'user_a')
+  const repopulated = { id: own, gatewaySession: s.session }
+  let epochDuringDelete
+  s.query = async (text, values) => {
+    if (text.startsWith('DELETE')) {
+      epochDuringDelete = globalThis.__fx0OwnerState.epoch
+      s.registry.set(own, repopulated)
+      throw new Error('synthetic removeOwnedSession failure')
+    }
+    return baseQuery(text, values)
+  }
+  const epochPreDelete = globalThis.__fx0OwnerState.epoch
+  assert.equal((await routes.session.DELETE(request('session', 'DELETE', own))).status, 503)
+  assert.equal(epochDuringDelete, epochPreDelete + 1)
+  assert.equal(globalThis.__fx0OwnerState.epoch, epochPreDelete + 2)
+  assert.equal(repopulated.gatewaySession, null)
+  assert.equal(s.registry.has(own), false)
 })
 
 test('page preference resolves after ownership without waiting for readTranscript, and never reads foreign state', async () => {

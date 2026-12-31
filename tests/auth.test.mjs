@@ -1501,6 +1501,7 @@ test('API auth leaves the readable signed-in hint to login, logout and account b
 })
 
 test('skipRefresh skips proactive refresh while enforcing revocation, expiry, and pending publication', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const revoked = revocations(t)
   const calls = mockRefreshNetwork(t, () => Response.json(tokenResponse()))
   const run = async (data, opts) => {
@@ -1510,7 +1511,7 @@ test('skipRefresh skips proactive refresh while enforcing revocation, expiry, an
     return { response, seen }
   }
 
-  // Inside the 15-min proactive window but still unexpired: no refresh, no Set-Cookie.
+  // Inside the 15-min proactive window but past the 1 s buffer: no refresh, no Set-Cookie.
   const freshish = session({ expiresAt: Date.now() + 5 * 60_000, refreshToken: 'skip-proactive' })
   const skipped = await run(freshish, { skipRefresh: true })
   assert.equal(skipped.response.status, 200)
@@ -1518,6 +1519,10 @@ test('skipRefresh skips proactive refresh while enforcing revocation, expiry, an
   assert.equal(skipped.response.headers.get('set-cookie'), null)
   assert.equal(skipped.seen.accessToken, freshish.accessToken)
   assert.deepEqual(revoked.checks, [freshish.loginId])
+
+  const justOutside = session({ expiresAt: Date.now() + 1_001, refreshToken: 'skip-outside-buffer' })
+  assert.equal((await run(justOutside, { skipRefresh: true })).response.status, 200)
+  assert.equal(calls(), 0)
 
   // Revoked grant is still rejected and cleared even with skipRefresh.
   revoked.ids.add(freshish.loginId)
@@ -1527,11 +1532,18 @@ test('skipRefresh skips proactive refresh while enforcing revocation, expiry, an
   assert.ok(denied.response.headers.getSetCookie().some((value) => value.startsWith(`${secure.grantCookieName(freshish.loginId)}=`) && value.includes('Max-Age=0')))
   revoked.ids.clear()
 
+  // Within the 1 s expiry buffer refreshes instead of risking a boundary 503.
+  const nearExpiry = session({ loginId: 'b'.repeat(32), expiresAt: Date.now() + 1_000, refreshToken: 'skip-near-expiry' })
+  const buffered = await run(nearExpiry, { skipRefresh: true })
+  assert.equal(buffered.response.status, 200)
+  assert.equal(calls(), 1)
+  assert.equal(buffered.seen.accessToken, 'rotated-access')
+
   // Already-expired grant still refreshes instead of returning 503.
   const expired = session({ expiresAt: Date.now() - 1000, refreshToken: 'skip-expired' })
   const renewed = await run(expired, { skipRefresh: true })
   assert.equal(renewed.response.status, 200)
-  assert.equal(calls(), 1)
+  assert.equal(calls(), 2)
   assert.equal(renewed.seen.accessToken, 'rotated-access')
 })
 

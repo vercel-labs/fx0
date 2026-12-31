@@ -136,7 +136,7 @@ async function identityToken(nonce = 'test-nonce') {
     .setAudience(process.env.VERCEL_OAUTH_CLIENT_ID).setExpirationTime('5m').sign(pair.privateKey)
 }
 
-function mockOAuth(t, token, refresh) {
+function mockOAuth(t, token, refresh, extraTokens = {}) {
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     if (String(url).startsWith('https://callback-redis.example')) return redisResponse(options)
     if (String(url) === 'https://vercel.com/.well-known/jwks') return Response.json({ keys: [jwk] })
@@ -149,7 +149,7 @@ function mockOAuth(t, token, refresh) {
       assert.equal(options.body.get('redirect_uri'), 'https://fx0.example/api/auth/callback')
       assert.equal(options.body.get('code_verifier'), 'x'.repeat(43))
       assert.equal(options.body.get('grant_type'), 'authorization_code')
-      return Response.json({ access_token: 'callback-access', refresh_token: 'callback-refresh', expires_in: 3600, id_token: token })
+      return Response.json({ access_token: 'callback-access', refresh_token: 'callback-refresh', expires_in: 3600, id_token: token, ...extraTokens })
     }
     assert.equal(options.headers.Authorization, 'Bearer callback-access')
     if (String(url).startsWith('https://api.vercel.com/v2/teams')) return Response.json({ teams: [{ id: 'team_callback', slug: 'callback-team' }] })
@@ -396,6 +396,22 @@ test('same-origin callback claims guest chats and clears fx0_guest; failures pre
   assert.equal(untrusted.headers.get('location'), 'https://fx0.example/')
   assert.equal(untrusted.headers.getSetCookie().some((value) => value.startsWith(`${GUEST_COOKIE}=`)), false)
   assert.deepEqual(claims, [])
+})
+
+test('callback preserves fx0_guest and skips claiming when sealSessionCookie throws', async (t) => {
+  const { newGuestSession, sealGuestSession, GUEST_COOKIE } = await import('../lib/trial.ts')
+  const guest = newGuestSession()
+  const cookieHeader = `${GUEST_COOKIE}=${await sealGuestSession(guest)}`
+  claims.length = 0; forgottenGuests.length = 0
+  // Oversized refresh token trips the real 4096-byte cookie limit in sealSessionCookie.
+  mockOAuth(t, await identityToken(), undefined, { refresh_token: 'r'.repeat(4000) })
+  const response = await GET(await callbackRequest(undefined, undefined, cookieHeader, process.env.APP_URL))
+  assert.equal(response.headers.get('location'), 'https://fx0.example/login?error=signin_failed')
+  assertFlowCleared(response)
+  assert.equal(response.headers.getSetCookie().some((value) => value.startsWith(`${GUEST_COOKIE}=`)), false)
+  assert.equal(response.headers.getSetCookie().some((value) => value.startsWith(`${secure.SESSION_COOKIE_NAME}=`)), false)
+  assert.deepEqual(claims, [])
+  assert.deepEqual(forgottenGuests, [])
 })
 
 test('configuration error clears flow and lands on the login page without reflecting untrusted callback origin', async () => {

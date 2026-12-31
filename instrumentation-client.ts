@@ -1,4 +1,4 @@
-import { initBotId } from 'botid/client/core'
+import { ensureBotId } from './components/botid-client'
 import { SIGNED_IN_HINT_COOKIE, SIGN_OUT_PENDING_COOKIE } from './lib/session-cookies'
 
 function hasCookie(name: string, value: string): boolean {
@@ -15,5 +15,5 @@ function hasCookie(name: string, value: string): boolean {
 // cookie leaves the request without a BotID token and fails server verification.
 if (typeof document !== 'undefined' && process.env.NEXT_PUBLIC_FX0_FREE_PROMPTS === '1' &&
     (!hasCookie(SIGNED_IN_HINT_COOKIE, '1') || hasCookie(SIGN_OUT_PENDING_COOKIE, '1'))) {
-  initBotId({ protect: [{ path: '/api/prompt', method: 'POST' }] })
+  ensureBotId()
 }

@@ -19,6 +19,10 @@ export const DELETE = withSessionRoute(async (_request, { host, id, user }) => {
     return Response.json({ error: 'Chat is busy; stop the active turn and retry' }, { status: 409 })
   }
   forgetSessionOwner(id)
-  await removeOwnedSession(user.id, id)
+  try {
+    await removeOwnedSession(user.id, id)
+  } finally {
+    forgetSessionOwner(id)
+  }
   return Response.json({ ok: true })
 })

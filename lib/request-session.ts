@@ -125,8 +125,8 @@ export function withRequestSession(body: SessionHandler, { skipRefresh = false }
       }
       let expiresAt = grant.expiresAt ?? 0
       let renewalStatus: RenewalStatus | undefined
-      const now = Date.now()
-      const shouldRefresh = needsTokenRefresh(grant, now) && (!skipRefresh || expiresAt <= now)
+      let now = Date.now()
+      const shouldRefresh = needsTokenRefresh(grant, now) && (!skipRefresh || expiresAt <= now + 1_000)
       if (!revoked && isAuthenticatedSession(grant) && (shouldRefresh || grant.credentialPublication)) {
         stage = 'renewal'
         const result = await renewSessionCredential(grant, requestId)
@@ -147,10 +147,10 @@ export function withRequestSession(body: SessionHandler, { skipRefresh = false }
           preparedValue = sealed.value
         }
         if (sealed) cookies.push(sealed)
+        now = Date.now()
         if (result.status === 'ok' || result.status === 'terminal') {
           // Session age separates a token that outlived its grant from a recent
           // login whose rotated cookie never reached this browser.
-          const now = Date.now()
           logAuth(result.status === 'ok' ? 'auth:session:renewed' : 'auth:session:ended', {
             user: logTag('user', grant.userId), login: logTag('login', grant.loginId), rt: logTag('refresh', grant.refreshToken!),
             sessionAgeS: Math.round((now - grant.loginAt) / 1000), accessExpiresInS: Math.round((grant.expiresAt - now) / 1000),
@@ -158,7 +158,7 @@ export function withRequestSession(body: SessionHandler, { skipRefresh = false }
         }
       }
 
-      if (renewalStatus === 'unavailable' || (!revoked && isAuthenticatedSession(grant) && expiresAt <= Date.now() && renewalStatus !== 'terminal')) {
+      if (renewalStatus === 'unavailable' || (!revoked && isAuthenticatedSession(grant) && expiresAt <= now && renewalStatus !== 'terminal')) {
         response = Response.json({ error: 'Authentication temporarily unavailable. Retry shortly.' }, {
           status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '5' },
         })
