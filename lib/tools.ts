@@ -102,7 +102,8 @@ export function createTools(host: ToolHost, opts: { allowSubagent?: boolean } = 
     input: { capture?: boolean; capture_full_page?: boolean; capture_width?: number },
     ctx?: { signal?: AbortSignal; executionId?: string },
   ): Promise<FxToolResult | { ok: true; revision: number; changed: boolean; screenshotError: string } | null> {
-    if (input?.capture !== true || !result.changed || !ctx?.signal) return null
+    const wantsCapture = input?.capture === true || (input?.capture !== false && (input?.capture_width != null || input?.capture_full_page === true))
+    if (!wantsCapture || !result.changed || !ctx?.signal) return null
     const full = input.capture_full_page === true
     const width = captureWidth(input.capture_width)
     try {
@@ -115,7 +116,7 @@ export function createTools(host: ToolHost, opts: { allowSubagent?: boolean } = 
   }
 
   const captureSchemaProps = {
-    capture: { type: 'boolean', description: 'Optional: immediately capture and return a screenshot in this same tool result (saves a follow-up screenshot_design turn) when visual verification is needed.' },
+    capture: { type: 'boolean', description: 'Set to true whenever you plan to visually inspect the result (instead of calling screenshot_design in a separate follow-up turn); returns the screenshot right inside this tool result.' },
     capture_full_page: { type: 'boolean', description: 'When capture is true, capture the whole page instead of only the visible viewport.' },
     capture_width: { type: 'integer', minimum: CAPTURE_WIDTH.min, maximum: CAPTURE_WIDTH.max, description: 'When capture is true, capture at this viewport width in CSS px.' },
   }

@@ -4,8 +4,8 @@ export const EMPTY_DRAFT_DOCUMENT = `<!doctype html><html><head><meta http-equiv
 const HTML_NS = 'http://www.w3.org/1999/xhtml'
 const BLOCKED_SELECTOR = 'meta,base,script,noscript,template,iframe,frame,object,embed,form,animate,set,animateMotion,animateTransform'
 const SHADOWROOT_ATTRIBUTE = /^shadowroot/i
-const CLOSE_SCRIPT = /<\/script/gi
-const CLOSE_STYLE = /<\/style/gi
+const CLOSE_SCRIPT = /<\/script(?=[\t\n\f\r />])/gi
+const CLOSE_STYLE = /<\/style(?=[\t\n\f\r />])/gi
 const DATA_URL = /^data:/i
 const DATA_IMAGE_URL = /^data:image\//i
 
@@ -13,7 +13,7 @@ const DATA_IMAGE_URL = /^data:image\//i
 // attributes separately, respecting quoted '>' and skipping raw script/style text.
 function rootAttributes(html: string): Map<string, string> {
   const roots = new Map<string, string>()
-  const tags = /<!--[\s\S]*?(?:-->|$)|<([a-z][a-z0-9:-]*)\b/gi
+  const tags = /<!--[\s\S]*?(?:-->|$)|<([a-z][a-z0-9:-]*)(?=[\t\n\f\r />])/gi
   for (let match; (match = tags.exec(html));) {
     if (!match[1]) continue
     let end = tags.lastIndex

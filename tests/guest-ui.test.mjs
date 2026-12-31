@@ -974,6 +974,42 @@ test('prompt stream releases GET /api/events pause after gap fallback timer when
   for (let i = 0; i < 4; i++) await tick()
 })
 
+test('draft promotion seeds knownGeneration and skips GET /api/model; mergeSessions preserves generation on equal lastActivity', async (t) => {
+  t.mock.method(console, 'info', () => {})
+  const ui = browser(t, {
+    '/api/prompt?session=new': () => new Response('', { headers: { 'content-type': 'text/event-stream', 'x-fx0-session': 'seeded-chat' } }),
+    '/api/events?session=seeded-chat&after=0': () => new Response('', { headers: { 'content-type': 'text/event-stream' } }),
+    '/api/events?session=listed&after=1': () => new Response('', { headers: { 'content-type': 'text/event-stream' } }),
+    '/api/session?session=listed': () => Response.json({
+      transcript: compactTranscript([{ type: 'user', seq: 1, id: 1, text: 'Old', at: 500 }], guestBoot.view),
+      summary: { id: 'listed', title: 'Listed', createdAt: 100, lastActivity: 500, busy: false },
+    }),
+  })
+  const app = mount(t, ui, {
+    ...guestBoot,
+    user: { id: 'owner', name: 'Owner' },
+    sessionId: 'draft',
+    sessions: [{ id: 'listed', title: 'Listed', createdAt: 100, lastActivity: 500, busy: false, generation: { model: 'z-model', effort: 'high', fast: true } }],
+  })
+  app.handle().restoreDraft({ text: 'Hi', images: [], designMd: null })
+  app.render()
+  app.send()
+  for (let i = 0; i < 6; i++) await tick()
+  app.render()
+  app.composer.flush()
+  for (let i = 0; i < 4; i++) await tick()
+  assert.equal(ui.requests.some(({ url }) => url === '/api/model?session=seeded-chat'), false, 'new chat reuses firstGeneration without GET /api/model')
+  const sidebar = find(app.tree(), (node) => node.type === Sidebar)
+  sidebar.props.onSelect('listed')
+  for (let i = 0; i < 6; i++) await tick()
+  app.render()
+  app.composer.flush()
+  for (let i = 0; i < 4; i++) await tick()
+  const composerProps = find(app.tree(), (node) => node.type === Composer).props
+  assert.deepEqual(composerProps.knownGeneration, { model: 'z-model', effort: 'high', fast: true }, 'mergeSessions preserves sidebar generation when snapshot omits it')
+  assert.equal(ui.requests.some(({ url }) => url === '/api/model?session=listed'), false, 'preserved generation avoids redundant GET /api/model')
+})
+
 test('background 401/403 leaves UI visible and opens no modal until an explicit send', (t) => {
   const ui = browser(t)
   const app = mount(t, ui)

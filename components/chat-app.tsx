@@ -103,7 +103,16 @@ function mergeSessions(previous: SessionInfo[], incoming: SessionInfo[]): Sessio
   const byId = new Map(previous.map((session) => [session.id, session]))
   for (const session of incoming) {
     const old = byId.get(session.id)
-    if (!old || session.lastActivity >= old.lastActivity) byId.set(session.id, session)
+    if (!old) {
+      byId.set(session.id, session)
+    } else if (session.lastActivity >= old.lastActivity) {
+      byId.set(session.id, {
+        ...session,
+        ...(session.generation ? {} : old.generation ? { generation: old.generation } : {}),
+        ...(session.artifactRevision != null ? {} : old.artifactRevision != null ? { artifactRevision: old.artifactRevision } : {}),
+        ...(session.trialChat != null ? {} : old.trialChat != null ? { trialChat: old.trialChat } : {}),
+      })
+    }
   }
   return [...byId.values()].sort((a, b) => b.lastActivity - a.lastActivity)
 }
@@ -261,6 +270,7 @@ function withCurrentSession(
   const lastPromptAt = events.reduce((latest, event) => event.type === 'user' ? Math.max(latest, event.at ?? 0) : latest, 0)
   const replayed = replayEvents(events, view)
   const summary: SessionInfo = {
+    ...current,
     id: sessionId,
     title: current?.title ?? firstUser?.text?.slice(0, 40) ?? null,
     createdAt: current?.createdAt ?? firstUser?.at ?? now,
@@ -937,7 +947,9 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
             ...(width ? { width } : {}),
             ...(knownMismatch ? { offscreen: true } : {}),
           }
-          if (knownMismatch) setOffscreenWarm({ sessionId: sourceSessionId, revision: request.revision })
+          if (knownMismatch || (width && (!knownPreview || knownPreview.sessionId !== sourceSessionId))) {
+            setOffscreenWarm({ sessionId: sourceSessionId, revision: request.revision })
+          }
           if (document.visibilityState === 'visible') {
             enqueueCapture(request)
           } else {
@@ -1760,7 +1772,10 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       if (creating) {
         const created = reservedId ?? response.headers.get('x-fx0-session')
         if (!created) throw new Error('the server did not return the new chat id')
-        createdSummary = withCurrentSession([], created, acceptedAt, [acceptedUser], DEFAULT_VIEW)[0]
+        const baseSummary = withCurrentSession([], created, acceptedAt, [acceptedUser], DEFAULT_VIEW)[0]
+        createdSummary = firstGeneration
+          ? { ...baseSummary, generation: { model: firstGeneration.model, effort: firstGeneration.effort, fast: firstGeneration.fast } }
+          : baseSummary
         // Promote the draft in place, unless the user already moved elsewhere.
         cacheSession(created, { transcript: compactTranscript([], DEFAULT_VIEW), summary: createdSummary })
         setActivityStarts((starts) => renameActivity(starts, targetSession, created))

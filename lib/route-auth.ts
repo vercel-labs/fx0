@@ -203,5 +203,5 @@ export async function reserveNewSession(user: AccountUser, billingTeamId: string
 
 export async function listOwnedSessions(userId: string, cursor?: string | null): Promise<SessionPage> {
   const { ids, nextCursor } = await ownedSessionPage(userId, cursor)
-  return { sessions: await readSessionSummaries(ids), nextCursor, now: Date.now() }
+  return { sessions: await readSessionSummaries(ids, { skipEmptyCheck: true }), nextCursor, now: Date.now() }
 }

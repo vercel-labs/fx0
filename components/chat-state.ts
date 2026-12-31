@@ -432,6 +432,7 @@ export function upsertSession(
   const index = sessions.findIndex((session) => session.id === sessionId)
   const current = index >= 0 ? sessions[index] : null
   const next: SessionInfo = {
+    ...current,
     id: sessionId,
     title: current?.title ?? (item.type === 'user' && item.text ? item.text.slice(0, 40) : null),
     createdAt: current?.createdAt ?? item.at ?? Date.now(),
