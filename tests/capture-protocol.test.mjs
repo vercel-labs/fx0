@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captureTrace, captureWidth, isCaptureMimeType } from '../lib/capture-protocol.ts'
 import { signCaptureToken, verifyCaptureToken } from '../lib/capture-token.ts'
-import { designCaptureScript, designCaptureStub } from '../lib/design-capture.ts'
+import { DESIGN_CAPTURE_RELAY, designCaptureScript, designCaptureStub } from '../lib/design-capture.ts'
+import { designCaptureShellHtml } from '../lib/design-artifact.ts'
 import { clearLocalSpeculativeCaptures, getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture, putLocalSpeculativeCapture } from '../lib/speculative-capture.ts'
 
 test('a capture width is rounded into range, and anything but a number asks for none', () => {
@@ -72,6 +73,14 @@ test('designCaptureStub omits the ~95 KB capture library bundled into designCapt
   assert.ok(stub.length < 10_000, `stub was ${stub.length} bytes`)
   assert.ok(full.length - stub.length > 80_000, `expected >80 KB saved, got ${full.length - stub.length}`)
   assert.ok(!stub.includes('preserveStylesheets'), 'stub uses the standard pipeline so <canvas> tag selectors stay intact')
+})
+
+test('designCaptureShellHtml emits a content-free wrapper that signals fx0-shell-ready without booting a child', () => {
+  const html = designCaptureShellHtml({ relay: DESIGN_CAPTURE_RELAY, script: designCaptureStub })
+  assert.ok(html.startsWith('<!doctype html>'))
+  assert.ok(html.includes('fx0-shell-ready'))
+  assert.ok(html.includes('"sessionId":""'))
+  assert.ok(html.length < 60_000, `shell was ${html.length} bytes`)
 })
 
 test('speculative capture LRU matches exact/±1px/auto widths, expires stale shots, and invalidates by revision', (t) => {

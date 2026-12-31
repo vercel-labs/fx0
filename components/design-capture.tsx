@@ -50,9 +50,18 @@ const captureUrl = (request: CaptureRequest, params: Record<string, string>) =>
   `/api/capture?${new URLSearchParams({ session: request.sessionId, cid: request.cid, ...(request.token ? { cap: request.token } : {}), ...params })}`
 
 let runtimeSourcePromise: Promise<string | null> | null = null
+let shellPrefetched = false
 
-/** Fetches the immutable fast-html-to-image IIFE once per page on the first capture. */
+const CAPTURE_SHELL_URL = process.env.NEXT_PUBLIC_VERCEL_DEPLOYMENT_ID
+  ? `/api/capture-shell?v=${encodeURIComponent(process.env.NEXT_PUBLIC_VERCEL_DEPLOYMENT_ID)}`
+  : '/api/capture-shell'
+
+/** Fetches the immutable fast-html-to-image IIFE once per page (and warms the empty capture shell). */
 export function loadCaptureRuntime(): Promise<string | null> {
+  if (!shellPrefetched && typeof window !== 'undefined') {
+    shellPrefetched = true
+    void fetch(CAPTURE_SHELL_URL, { credentials: 'same-origin' }).catch(() => { shellPrefetched = false })
+  }
   if (!runtimeSourcePromise) {
     const pending = fetch(`/api/capture-runtime?v=${encodeURIComponent(FAST_HTML_TO_IMAGE_VERSION)}`, {
       credentials: 'same-origin',
@@ -287,14 +296,15 @@ export default function DesignCapture({
   const revision = request?.revision ?? null
   const lastWidthRef = useRef<number | undefined>(request?.width)
   if (request) lastWidthRef.current = request.width
-  const initialSrc = sessionId && revision != null
-    ? artifactFrameUrl(sessionId, revision)
-    : warmTarget
-      ? artifactFrameUrl(warmTarget.sessionId, warmTarget.revision)
-      : ''
-  const [iframeSrc, setIframeSrc] = useState(initialSrc)
+  const [iframeSrc, setIframeSrc] = useState(() => {
+    if (sessionId && revision != null) {
+      return getPreviewFrame?.(sessionId, revision) ? CAPTURE_SHELL_URL : artifactFrameUrl(sessionId, revision)
+    }
+    return warmTarget ? artifactFrameUrl(warmTarget.sessionId, warmTarget.revision) : ''
+  })
   const iframeSrcRef = useRef(iframeSrc)
   iframeSrcRef.current = iframeSrc
+  const shellReadyRef = useRef(false)
   const wrapperSessionRef = useRef<string | null>(null)
   const paintedRef = useRef<{ sessionId: string; revision: number } | null>(null)
 
@@ -350,16 +360,68 @@ export default function DesignCapture({
       latest.current.onDone(cid)
       void reportCaptureFailure(activeRequest, reason)
     }
+    let pendingSnapshot: { sourceHtml: string; renderHtml: string } | null = null
+    let replacePosted = false
+    const targetUrl = artifactFrameUrl(sessionId, revision)
+    const navigateToTarget = (forceReload = false) => {
+      if (disposed || started) return
+      clearReplaceTimer()
+      if (iframeSrcRef.current !== targetUrl) {
+        shellReadyRef.current = false
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        iframeSrcRef.current = targetUrl
+        setIframeSrc(targetUrl)
+      } else if (forceReload || (paintedRef.current && paintedRef.current.revision !== revision)) {
+        shellReadyRef.current = false
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        try { frame.current?.contentWindow?.location.reload() } catch { /* ignore */ }
+      }
+    }
+    const postReplace = (snapshot: { sourceHtml: string; renderHtml: string }): boolean => {
+      if (disposed || started || replacePosted) return false
+      const currentTarget = frame.current?.contentWindow
+      if (!currentTarget) return false
+      replacePosted = true
+      paintedRef.current = null
+      try {
+        currentTarget.postMessage({
+          type: 'fx0-preview-replace',
+          protocol: PREVIEW_PROTOCOL,
+          sessionId,
+          revision,
+          sourceHtml: snapshot.sourceHtml,
+          renderHtml: snapshot.renderHtml,
+        }, window.location.origin)
+        // If a cached wrapper from before this deploy ignores fx0-preview-replace,
+        // fall back to navigation quickly instead of waiting the full CAPTURE_PAINT_MS.
+        clearReplaceTimer()
+        replaceTimer = setTimeout(() => {
+          replaceTimer = null
+          navigateToTarget(true)
+        }, 500)
+        return true
+      } catch {
+        replacePosted = false
+        return false
+      }
+    }
     const onMessage = (event: MessageEvent) => {
       const target = frame.current?.contentWindow
       if (started || !target || event.source !== target || event.origin !== window.location.origin) return
-      if (event.data?.type === 'fx0-artifact-painted') {
+      if (event.data?.type === 'fx0-shell-ready' && event.data?.protocol === PREVIEW_PROTOCOL) {
+        shellReadyRef.current = true
+        if (pendingSnapshot && !postReplace(pendingSnapshot)) navigateToTarget()
+      } else if (event.data?.type === 'fx0-artifact-painted') {
         const paintedRev = typeof event.data.revision === 'number' ? event.data.revision : revision
         if (event.data.sessionId && event.data.sessionId !== sessionId) return
+        if (iframeSrcRef.current === CAPTURE_SHELL_URL) shellReadyRef.current = true
         wrapperSessionRef.current = sessionId
         paintedRef.current = { sessionId, revision: paintedRev }
         if (paintedRev === revision) runCapture(target)
       } else if (event.data?.type === 'fx0-preview-error' && event.data?.protocol === PREVIEW_PROTOCOL) {
+        shellReadyRef.current = false
         paintedRef.current = null
         wrapperSessionRef.current = null
         fail('not-painted')
@@ -378,22 +440,9 @@ export default function DesignCapture({
     }
     window.addEventListener('message', onMessage)
     window.addEventListener('blur', onBlur)
-    const targetUrl = artifactFrameUrl(sessionId, revision)
-    const navigateToTarget = (forceReload = false) => {
-      if (disposed || started) return
-      clearReplaceTimer()
-      if (iframeSrcRef.current !== targetUrl) {
-        paintedRef.current = null
-        wrapperSessionRef.current = null
-        iframeSrcRef.current = targetUrl
-        setIframeSrc(targetUrl)
-      } else if (forceReload || (paintedRef.current && paintedRef.current.revision !== revision)) {
-        paintedRef.current = null
-        wrapperSessionRef.current = null
-        try { frame.current?.contentWindow?.location.reload() } catch { /* ignore */ }
-      }
-    }
     const target = frame.current?.contentWindow
+    const previewWin = latest.current.getPreviewFrame?.(sessionId, revision) ?? null
+    const canReplaceWarm = Boolean(target && (shellReadyRef.current || wrapperSessionRef.current === sessionId))
     if (target && paintedRef.current?.sessionId === sessionId && paintedRef.current.revision === revision) {
       // Reuse the already-painted iframe after waiting two frames for any width resize.
       raf1 = requestAnimationFrame(() => {
@@ -402,39 +451,38 @@ export default function DesignCapture({
           if (currentTarget) runCapture(currentTarget)
         })
       })
-    } else if (target && wrapperSessionRef.current === sessionId) {
-      // Warm wrapper is loaded for this session on an earlier revision: try cloning the
-      // prepared HTML straight from PreviewPane to avoid a duplicate /api/artifact-frame fetch.
-      const previewWin = latest.current.getPreviewFrame?.(sessionId, revision) ?? null
-      if (previewWin && previewWin !== target) {
-        void requestPreviewSnapshot(previewWin, sessionId, revision).then((snapshot) => {
-          if (disposed || started) return
-          const currentTarget = frame.current?.contentWindow
-          if (snapshot && currentTarget) {
-            paintedRef.current = null
-            try {
-              currentTarget.postMessage({
-                type: 'fx0-preview-replace',
-                protocol: PREVIEW_PROTOCOL,
-                sessionId,
-                revision,
-                sourceHtml: snapshot.sourceHtml,
-                renderHtml: snapshot.renderHtml,
-              }, window.location.origin)
-              // If a cached wrapper from before this deploy ignores fx0-preview-replace,
-              // fall back to navigation quickly instead of waiting the full CAPTURE_PAINT_MS.
-              replaceTimer = setTimeout(() => {
-                replaceTimer = null
-                navigateToTarget(true)
-              }, 500)
-              return
-            } catch { /* fall through to navigate */ }
-          }
-          navigateToTarget()
-        })
-      } else {
-        navigateToTarget()
+    } else if (canReplaceWarm && previewWin && previewWin !== target) {
+      // Warm wrapper (or static capture shell) is already loaded: clone PreviewPane's
+      // prepared HTML directly to avoid a duplicate /api/artifact-frame fetch.
+      void requestPreviewSnapshot(previewWin, sessionId, revision).then((snapshot) => {
+        if (disposed || started) return
+        if (!snapshot || !postReplace(snapshot)) navigateToTarget()
+      })
+    } else if (previewWin && previewWin !== target) {
+      // PreviewPane already painted this revision (e.g. rev 1): boot the cacheable empty
+      // capture shell in parallel with requesting the snapshot from PreviewPane.
+      if (iframeSrcRef.current !== CAPTURE_SHELL_URL) {
+        shellReadyRef.current = false
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        iframeSrcRef.current = CAPTURE_SHELL_URL
+        setIframeSrc(CAPTURE_SHELL_URL)
+      } else if (target) {
+        try { target.postMessage({ type: 'fx0-preview-status', protocol: PREVIEW_PROTOCOL }, window.location.origin) } catch { /* ignore */ }
       }
+      replaceTimer = setTimeout(() => {
+        replaceTimer = null
+        navigateToTarget()
+      }, 500)
+      void requestPreviewSnapshot(previewWin, sessionId, revision).then((snapshot) => {
+        if (disposed || started) return
+        if (!snapshot) {
+          navigateToTarget()
+          return
+        }
+        pendingSnapshot = snapshot
+        if (shellReadyRef.current && !postReplace(snapshot)) navigateToTarget()
+      })
     } else if (iframeSrcRef.current !== targetUrl) {
       navigateToTarget()
     } else if (target) {

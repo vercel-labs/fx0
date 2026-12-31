@@ -23,3 +23,7 @@ test('the screenshot upload shares the prompt route\'s function configuration', 
 test('the capture runtime shares the prompt route\'s function configuration', async () => {
   assert.equal(await maxDuration('capture-runtime'), await maxDuration('prompt'))
 })
+
+test('the capture shell shares the prompt route\'s function configuration', async () => {
+  assert.equal(await maxDuration('capture-shell'), await maxDuration('prompt'))
+})

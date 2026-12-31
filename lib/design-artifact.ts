@@ -162,6 +162,7 @@ const design=${serializedArtifact};
 const images=${serializedImages};
 const preview=${scriptJson(wirePreview)};
 if(preview&&preview.sourceHtml===undefined)preview.sourceHtml=preview.renderHtml;
+const shell=Boolean(preview&&preview.sessionId===''&&preview.revision===0);
 let artifact=null;
 let token=${serializedReadyToken};
 let documentId=token;
@@ -186,8 +187,8 @@ const captureRuntimeJs=${runtimeJs};
 const safe=value=>JSON.stringify(value).replaceAll('<',String.fromCharCode(92)+'u003c');
 // A child's rAF can run before this wrapper finishes loading. Revealing that
 // still-loading wrapper exposes the app background (black in dark mode).
-const painted=()=>{if(hasLoaded)parent.postMessage(preview?{type:'fx0-artifact-painted',protocol:1,sessionId:preview.sessionId,revision:current.revision,documentId,updateReady:hotReady}:{type:'fx0-artifact-painted'},location.origin);};
-addEventListener('load',()=>{hasLoaded=true;if(hasPainted)painted();},{once:true});
+const painted=()=>{if(hasLoaded)parent.postMessage(preview?{type:'fx0-artifact-painted',protocol:1,sessionId:current.sessionId??preview.sessionId,revision:current.revision,documentId,updateReady:hotReady}:{type:'fx0-artifact-painted'},location.origin);};
+addEventListener('load',()=>{hasLoaded=true;if(hasPainted)painted();else if(shell&&!current)parent.postMessage({type:'fx0-shell-ready',protocol:1},location.origin);},{once:true});
 const reply=(task,status,reason)=>parent.postMessage({type:'fx0-preview-result',protocol:1,sessionId:preview.sessionId,requestId:task.requestId,documentId:task.documentId,revision:task.payload.revision,status,...(reason?{reason}:{})},location.origin);
 const finish=(task,status,reason)=>{if(pending!==task)return;pending=null;task.controller.abort();reply(task,status,reason);};
 const restore=()=>{
@@ -198,7 +199,7 @@ const restore=()=>{
   const parts=[html];
   if(preview){
     documentId=token=crypto.randomUUID();
-    const seed={sessionId:preview.sessionId,revision:current.revision,...(current.sourceHtml===html?{}:{sourceHtml:current.sourceHtml}),renderHtml:html,documentId,parentOrigin:location.origin,token};
+    const seed={sessionId:current.sessionId??preview.sessionId,revision:current.revision,...(current.sourceHtml===html?{}:{sourceHtml:current.sourceHtml}),renderHtml:html,documentId,parentOrigin:location.origin,token};
     const bootstrap=${CHILD_BOOTSTRAP}.replace(${CHILD_BOOTSTRAP_TARGET},JSON.stringify(token));
     const runtime=captureRuntimeJs?captureRuntimeJs.replaceAll(${RUNTIME_TARGET},JSON.stringify(token)):'';
     parts.length=0;
@@ -216,21 +217,23 @@ const validPayload=value=>value&&value.protocol===1&&value.sessionId===preview.s
 addEventListener('message',event=>{
   const data=event.data;
   if(event.source===parent&&event.origin===location.origin&&preview){
-    if(data?.type==='fx0-preview-status'&&data.protocol===1){if(hasPainted)painted();return;}
+    if(data?.type==='fx0-preview-status'&&data.protocol===1){if(hasPainted)painted();else if(shell&&!current&&hasLoaded)parent.postMessage({type:'fx0-shell-ready',protocol:1},location.origin);return;}
     if(data?.type==='fx0-preview-snapshot'&&data.protocol===1&&typeof data.requestId==='string'&&data.requestId&&data.requestId.length<=128){
       if(current&&current.revision===data.revision&&current.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}){
-        parent.postMessage({type:'fx0-preview-snapshot-reply',protocol:1,requestId:data.requestId,sessionId:preview.sessionId,revision:current.revision,sourceHtml:current.sourceHtml,renderHtml:current.renderHtml},location.origin);
+        parent.postMessage({type:'fx0-preview-snapshot-reply',protocol:1,requestId:data.requestId,sessionId:current.sessionId??preview.sessionId,revision:current.revision,sourceHtml:current.sourceHtml,renderHtml:current.renderHtml},location.origin);
       }
       return;
     }
-    if(data?.type==='fx0-preview-replace'&&data.protocol===1&&data.sessionId===preview.sessionId&&Number.isSafeInteger(data.revision)&&data.revision>0&&typeof data.sourceHtml==='string'&&new TextEncoder().encode(data.sourceHtml).length<=${MAX_DESIGN_ARTIFACT_BYTES}&&typeof data.renderHtml==='string'&&data.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}&&/^<!doctype html>/i.test(data.renderHtml)){
+    const replaceSessionOk=shell?(typeof data?.sessionId==='string'&&data.sessionId.length>0&&data.sessionId.length<=128):data?.sessionId===preview.sessionId;
+    if(data?.type==='fx0-preview-replace'&&data.protocol===1&&replaceSessionOk&&Number.isSafeInteger(data.revision)&&data.revision>0&&typeof data.sourceHtml==='string'&&new TextEncoder().encode(data.sourceHtml).length<=${MAX_DESIGN_ARTIFACT_BYTES}&&typeof data.renderHtml==='string'&&data.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}&&/^<!doctype html>/i.test(data.renderHtml)){
       replaced=true;
       initialController.abort();
-      current={sourceHtml:data.sourceHtml,renderHtml:data.renderHtml,revision:data.revision};
+      current={sessionId:data.sessionId,sourceHtml:data.sourceHtml,renderHtml:data.renderHtml,revision:data.revision};
       restore();
       if(!frame.isConnected)document.querySelector('#frame-root').append(frame);
       return;
     }
+    if(shell)return;
     if(!data||data.protocol!==1||data.documentId!==documentId||typeof data.requestId!=='string'||!data.requestId||data.requestId.length>128)return;
     if(data.type==='fx0-preview-cancel'){
       if(pending&&pending.requestId===data.requestId&&pending.phase==='prepare')finish(pending,'error','cancelled');
@@ -266,7 +269,7 @@ addEventListener('message',event=>{
   }
   // Paint and link messages are observations, never authority to fetch or mutate the host.
   if(data.type==='painted'){hasPainted=true;painted();}
-  if(data.type==='interacted'&&preview&&current){parent.postMessage({type:'fx0-artifact-interacted',protocol:1,sessionId:preview.sessionId,revision:current.revision},location.origin);}
+  if(data.type==='interacted'&&preview&&!shell&&current){parent.postMessage({type:'fx0-artifact-interacted',protocol:1,sessionId:preview.sessionId,revision:current.revision},location.origin);}
   if(data.type==='open'&&typeof data.url==='string'&&navigator.userActivation?.isActive!==false){
     parent.postMessage({type:'fx0-artifact-open',url:data.url},location.origin);
   }
@@ -328,15 +331,22 @@ const initialController=new AbortController();
 let disposed=false;
 addEventListener('pagehide',()=>{disposed=true;initialController.abort();if(pending)finish(pending,'error','unmounted');if(artifact)URL.revokeObjectURL(artifact);});
 const initial=preview??{renderHtml:design,sourceHtml:design,revision:0,images};
-prepare(initial,initialController).then(renderHtml=>{
-  if(disposed||replaced)return;
-  current={sourceHtml:initial.sourceHtml,renderHtml,revision:initial.revision};
-  restore();
-  document.querySelector('#frame-root').append(frame);
-});
+if(!shell){
+  prepare(initial,initialController).then(renderHtml=>{
+    if(disposed||replaced)return;
+    current={sourceHtml:initial.sourceHtml,renderHtml,revision:initial.revision};
+    restore();
+    document.querySelector('#frame-root').append(frame);
+  });
+}
 </script>
 </body>
 </html>`
+}
+
+/** Empty, cacheable wrapper shell with no session data; populated via same-origin fx0-preview-replace. */
+export function designCaptureShellHtml(capture: DesignFrameCapture): string {
+  return designFrameHtml('', 'shell', [], { protocol: 1, sessionId: '', revision: 0, sourceHtml: '', renderHtml: '', images: [] }, capture)
 }
 
 function designArtifactBootstrap(readyToken?: string): string {
