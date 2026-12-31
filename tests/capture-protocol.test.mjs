@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { captureTrace, captureWidth } from '../lib/capture-protocol.ts'
 import { signCaptureToken, verifyCaptureToken } from '../lib/capture-token.ts'
+import { designCaptureScript, designCaptureStub } from '../lib/design-capture.ts'
 
 test('a capture width is rounded into range, and anything but a number asks for none', () => {
   assert.deepEqual([1440, 1440.4, 100, 5000].map(captureWidth), [1440, 1440, 320, 1920])
@@ -47,4 +48,11 @@ test('capture capability tokens bind kind, session, scope and expiry with HMAC',
   assert.equal(verifyCaptureToken(`${tok}x`, 'sess-1', 'cid-1', 'capture'), false)
   const expired = signCaptureToken('sess-1', 'cid-1', 'capture', -10)
   assert.equal(verifyCaptureToken(expired, 'sess-1', 'cid-1', 'capture'), false)
+})
+
+test('designCaptureStub omits the ~95 KB capture library bundled into designCaptureScript', () => {
+  const stub = designCaptureStub('tok')
+  const full = designCaptureScript('tok')
+  assert.ok(stub.length < 10_000, `stub was ${stub.length} bytes`)
+  assert.ok(full.length - stub.length > 80_000, `expected >80 KB saved, got ${full.length - stub.length}`)
 })

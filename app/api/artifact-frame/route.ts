@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { ARTIFACT_IMAGE_PATH, artifactImageSrc } from '../../../lib/artifact-image'
 import { designFrameCsp, designFrameHtml, googleFontStylesheets, normalizeDesignArtifactHtml, remoteImagesEnabled } from '../../../lib/design-artifact'
-import { DESIGN_CAPTURE_RELAY, designCaptureScript } from '../../../lib/design-capture'
+import { DESIGN_CAPTURE_RELAY, designCaptureStub } from '../../../lib/design-capture'
 import { resolveGoogleFonts } from '../../../lib/google-fonts'
 import { PREVIEW_PROTOCOL, type PreviewPayload } from '../../../lib/preview-update'
 import { cachedGoogleFontCss } from '../../../lib/remote-image-cache'
@@ -13,7 +13,9 @@ import { log } from '../../../lib/session'
 
 export const maxDuration = 30
 
-const FRAME_CAPTURE = { relay: DESIGN_CAPTURE_RELAY, script: designCaptureScript }
+// Every preview carries only the lightweight capture stub (~5 KB); the ~106 KB capture
+// library is fetched once on demand from /api/capture-runtime when a capture is requested.
+const FRAME_CAPTURE = { relay: DESIGN_CAPTURE_RELAY, script: designCaptureStub }
 const PERMISSIONS_POLICY =
   'accelerometer=(), camera=(), clipboard-read=(), clipboard-write=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=()'
 

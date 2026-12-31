@@ -278,6 +278,8 @@ export function previewUpdateRuntime(seed: PreviewSeed): void {
         return () => {
           // Retain the sheet and all shared unchanged rules that authored code may cache.
           splice(sheet)
+          const g = globalThis as unknown as { __fx0CssEpoch?: number }
+          g.__fx0CssEpoch = (g.__fx0CssEpoch ?? 0) + 1
           sheets.get(live)!.renderText = after.textContent
           checkSheet(live, after, next)
         }

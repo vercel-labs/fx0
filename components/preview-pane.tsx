@@ -462,6 +462,7 @@ export default function PreviewPane({
   // the design on screen. Never capture a frame retained from another scope.
   const captureDone = useRef(onCaptureDone)
   captureDone.current = onCaptureDone
+  const captureAbort = useRef<AbortController | null>(null)
   const waitingCapture = useRef<{ request: CaptureRequest; timer: ReturnType<typeof setTimeout>; loading: boolean } | null>(null)
   const settleCapture = (request: CaptureRequest): boolean => {
     if (waitingCapture.current?.request !== request) return false
@@ -479,7 +480,11 @@ export default function PreviewPane({
     if (!capture) return
     const request = capture
     waitingCapture.current = { request, timer: setTimeout(() => handOffCapture(request), CAPTURE_PREVIEW_START_MS), loading: false }
-    return () => handOffCapture(request)
+    return () => {
+      captureAbort.current?.abort()
+      captureAbort.current = null
+      handOffCapture(request)
+    }
   }, [capture?.cid, scope]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const waiting = waitingCapture.current
@@ -488,8 +493,12 @@ export default function PreviewPane({
     if (!accessAllowed || !current || request.sessionId !== source.sessionId || viewing != null) return handOffCapture(request)
     const index = slots.findIndex((slot) => slot?.appliedRevision === request.revision)
     const frame = index < 0 ? null : frames.current[index]
+    if (!frame && source.revision > request.revision) return handOffCapture(request)
     if (!frame && source.revision !== request.revision) return
-    if (frame && frame.getBoundingClientRect().width < 1) return handOffCapture(request)
+    if (frame) {
+      const rectWidth = Math.round(frame.getBoundingClientRect().width)
+      if (rectWidth < 1 || (request.width && Math.abs(rectWidth - request.width) > 1)) return handOffCapture(request)
+    }
     if (!frame || front !== index || !frame.contentWindow) {
       if (!waiting.loading) {
         clearTimeout(waiting.timer)
@@ -501,24 +510,28 @@ export default function PreviewPane({
     if (!canCapture.current()) return failCapture(request, 'capture-failed')
     settleCapture(request)
     capturingScope.current = scope
+    const controller = new AbortController()
+    captureAbort.current = controller
     const askedAt = Date.now()
     let released = false
     const releaseCapture = () => {
       if (released) return
       released = true
+      if (captureAbort.current === controller) captureAbort.current = null
       if (capturingScope.current === scope) capturingScope.current = null
       resumeUpdates.current()
     }
-    void captureFrame(frame.contentWindow, request.cid, request.full)
+    void captureFrame(frame.contentWindow, request.cid, request.full, controller.signal)
       .then((reply) => {
         // Bytes are fixed now; a slow upload must not hold later preview updates.
         releaseCapture()
+        if (controller.signal.aborted) return
         if (currentScope.current !== scope) return reportCaptureFailure(request, 'capture-failed')
         return sendCapture(request, reply, { path: 'preview', askedAt })
       })
       .finally(() => {
         releaseCapture()
-        captureDone.current?.(request.cid, true)
+        if (!controller.signal.aborted) captureDone.current?.(request.cid, true)
       })
   }, [capture?.cid, current, slots, front, source.sessionId, source.revision, viewing, accessAllowed]) // eslint-disable-line react-hooks/exhaustive-deps
   const published = front != null
