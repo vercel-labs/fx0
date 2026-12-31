@@ -164,7 +164,7 @@ const preview=${scriptJson(wirePreview)};
 if(preview&&preview.sourceHtml===undefined)preview.sourceHtml=preview.renderHtml;
 const shell=Boolean(preview&&preview.sessionId===''&&preview.revision===0);
 let artifact=null;
-let token=${serializedReadyToken};
+let token=shell?null:${serializedReadyToken};
 let documentId=token;
 let current=null;
 let pending=null;
@@ -187,14 +187,14 @@ const captureRuntimeJs=${runtimeJs};
 const safe=value=>JSON.stringify(value).replaceAll('<',String.fromCharCode(92)+'u003c');
 // A child's rAF can run before this wrapper finishes loading. Revealing that
 // still-loading wrapper exposes the app background (black in dark mode).
-const painted=()=>{if(hasLoaded)parent.postMessage(preview?{type:'fx0-artifact-painted',protocol:1,sessionId:current.sessionId??preview.sessionId,revision:current.revision,documentId,updateReady:hotReady}:{type:'fx0-artifact-painted'},location.origin);};
+const painted=()=>{if(!hasLoaded||(preview&&!current))return;parent.postMessage(preview?{type:'fx0-artifact-painted',protocol:1,sessionId:current.sessionId??preview.sessionId,revision:current.revision,documentId,updateReady:hotReady}:{type:'fx0-artifact-painted'},location.origin);};
 addEventListener('load',()=>{hasLoaded=true;if(hasPainted)painted();else if(shell&&!current)parent.postMessage({type:'fx0-shell-ready',protocol:1},location.origin);},{once:true});
 const reply=(task,status,reason)=>parent.postMessage({type:'fx0-preview-result',protocol:1,sessionId:preview.sessionId,requestId:task.requestId,documentId:task.documentId,revision:task.payload.revision,status,...(reason?{reason}:{})},location.origin);
 const finish=(task,status,reason)=>{if(pending!==task)return;pending=null;task.controller.abort();reply(task,status,reason);};
 const restore=()=>{
   if(!current)return;
   if(pending)finish(pending,'reload','document-restarted');
-  hotReady=hasPainted=false;readySignals=consumedSignals=0;lastHeartbeat=Date.now();
+  hotReady=hasPainted=false;readySignals=consumedSignals=0;holdUntil=0;lastHeartbeat=Date.now();
   const html=current.renderHtml;
   const parts=[html];
   if(preview){
@@ -218,14 +218,14 @@ addEventListener('message',event=>{
   const data=event.data;
   if(event.source===parent&&event.origin===location.origin&&preview){
     if(data?.type==='fx0-preview-status'&&data.protocol===1){if(hasPainted)painted();else if(shell&&!current&&hasLoaded)parent.postMessage({type:'fx0-shell-ready',protocol:1},location.origin);return;}
-    if(data?.type==='fx0-preview-snapshot'&&data.protocol===1&&typeof data.requestId==='string'&&data.requestId&&data.requestId.length<=128){
+    if(!shell&&data?.type==='fx0-preview-snapshot'&&data.protocol===1&&typeof data.requestId==='string'&&data.requestId&&data.requestId.length<=128){
       if(current&&current.revision===data.revision&&current.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}){
         parent.postMessage({type:'fx0-preview-snapshot-reply',protocol:1,requestId:data.requestId,sessionId:current.sessionId??preview.sessionId,revision:current.revision,sourceHtml:current.sourceHtml,renderHtml:current.renderHtml},location.origin);
       }
       return;
     }
-    const replaceSessionOk=shell?(typeof data?.sessionId==='string'&&data.sessionId.length>0&&data.sessionId.length<=128):data?.sessionId===preview.sessionId;
-    if(data?.type==='fx0-preview-replace'&&data.protocol===1&&replaceSessionOk&&Number.isSafeInteger(data.revision)&&data.revision>0&&typeof data.sourceHtml==='string'&&new TextEncoder().encode(data.sourceHtml).length<=${MAX_DESIGN_ARTIFACT_BYTES}&&typeof data.renderHtml==='string'&&data.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}&&/^<!doctype html>/i.test(data.renderHtml)){
+    const replaceSessionOk=shell?(typeof data?.sessionId==='string'&&/^[a-z0-9-]{1,40}$/.test(data.sessionId)):data?.sessionId===preview.sessionId;
+    if(data?.type==='fx0-preview-replace'&&data.protocol===1&&replaceSessionOk&&Number.isSafeInteger(data.revision)&&data.revision>0&&typeof data.sourceHtml==='string'&&data.sourceHtml.length<=${MAX_DESIGN_ARTIFACT_BYTES}&&new TextEncoder().encode(data.sourceHtml).length<=${MAX_DESIGN_ARTIFACT_BYTES}&&typeof data.renderHtml==='string'&&data.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}&&/^<!doctype html>/i.test(data.renderHtml)){
       replaced=true;
       initialController.abort();
       current={sessionId:data.sessionId,sourceHtml:data.sourceHtml,renderHtml:data.renderHtml,revision:data.revision};
@@ -251,7 +251,7 @@ addEventListener('message',event=>{
     }).catch(()=>finish(task,'error','preparation-failed'));
     return;
   }
-  if(event.source!==frame.contentWindow||data?.token!==token)return;
+  if(!frame.contentWindow||!token||event.source!==frame.contentWindow||data?.token!==token)return;
   lastHeartbeat=Date.now();
   if(data.type==='ready')readySignals++;
   if(data.type==='fx0-preview-ready'&&data.protocol===1&&data.documentId===documentId&&data.revision===current?.revision){hotReady=data.ready===true;return;}
@@ -268,9 +268,9 @@ addEventListener('message',event=>{
     return;
   }
   // Paint and link messages are observations, never authority to fetch or mutate the host.
-  if(data.type==='painted'){hasPainted=true;painted();}
+  if(data.type==='painted'&&current){hasPainted=true;painted();}
   if(data.type==='interacted'&&preview&&!shell&&current){parent.postMessage({type:'fx0-artifact-interacted',protocol:1,sessionId:preview.sessionId,revision:current.revision},location.origin);}
-  if(data.type==='open'&&typeof data.url==='string'&&navigator.userActivation?.isActive!==false){
+  if(data.type==='open'&&!shell&&current&&typeof data.url==='string'&&navigator.userActivation?.isActive!==false){
     parent.postMessage({type:'fx0-artifact-open',url:data.url},location.origin);
   }
 });

@@ -60,7 +60,16 @@ const CAPTURE_SHELL_URL = process.env.NEXT_PUBLIC_VERCEL_DEPLOYMENT_ID
 export function loadCaptureRuntime(): Promise<string | null> {
   if (!shellPrefetched && typeof window !== 'undefined') {
     shellPrefetched = true
-    void fetch(CAPTURE_SHELL_URL, { credentials: 'same-origin' }).catch(() => { shellPrefetched = false })
+    void fetch(CAPTURE_SHELL_URL, { credentials: 'same-origin' })
+      .then(async (response) => {
+        if (!response.ok) {
+          shellPrefetched = false
+          await response.body?.cancel()
+          return
+        }
+        await response.text()
+      })
+      .catch(() => { shellPrefetched = false })
   }
   if (!runtimeSourcePromise) {
     const pending = fetch(`/api/capture-runtime?v=${encodeURIComponent(FAST_HTML_TO_IMAGE_VERSION)}`, {
@@ -297,6 +306,7 @@ export default function DesignCapture({
   const lastWidthRef = useRef<number | undefined>(request?.width)
   if (request) lastWidthRef.current = request.width
   const [iframeSrc, setIframeSrc] = useState(() => {
+    if (!accessAllowed) return ''
     if (sessionId && revision != null) {
       return getPreviewFrame?.(sessionId, revision) ? CAPTURE_SHELL_URL : artifactFrameUrl(sessionId, revision)
     }
@@ -309,16 +319,23 @@ export default function DesignCapture({
   const paintedRef = useRef<{ sessionId: string; revision: number } | null>(null)
 
   useLayoutEffect(() => {
-    if (!cid || !sessionId || revision == null) return
     const activeRequest = latest.current.request
+    if (!accessAllowed) {
+      shellReadyRef.current = false
+      wrapperSessionRef.current = null
+      paintedRef.current = null
+      iframeSrcRef.current = ''
+      setIframeSrc('')
+      if (cid && activeRequest?.cid === cid) {
+        latest.current.onDone(cid)
+        void reportCaptureFailure(activeRequest, 'not-painted')
+      }
+      return
+    }
+    if (!cid || !sessionId || revision == null) return
     if (!activeRequest || activeRequest.cid !== cid) return
     // Ensure the capture runtime is already downloading while the frame paints.
     void loadCaptureRuntime()
-    if (!accessAllowed) {
-      latest.current.onDone(cid)
-      void reportCaptureFailure(activeRequest, 'not-painted')
-      return
-    }
     let started = false
     let disposed = false
     let blurTimer: ReturnType<typeof setTimeout> | null = null
@@ -364,6 +381,7 @@ export default function DesignCapture({
     let replacePosted = false
     const targetUrl = artifactFrameUrl(sessionId, revision)
     const navigateToTarget = (forceReload = false) => {
+      pendingSnapshot = null
       if (disposed || started) return
       clearReplaceTimer()
       if (iframeSrcRef.current !== targetUrl) {
@@ -409,13 +427,22 @@ export default function DesignCapture({
     }
     const onMessage = (event: MessageEvent) => {
       const target = frame.current?.contentWindow
-      if (started || !target || event.source !== target || event.origin !== window.location.origin) return
+      if (started || !target || !iframeSrcRef.current || event.source !== target || event.origin !== window.location.origin) return
+      try {
+        if (frame.current?.contentDocument?.URL !== new URL(iframeSrcRef.current, window.location.origin).href) return
+      } catch {
+        return
+      }
       if (event.data?.type === 'fx0-shell-ready' && event.data?.protocol === PREVIEW_PROTOCOL) {
+        if (iframeSrcRef.current !== CAPTURE_SHELL_URL) return
         shellReadyRef.current = true
-        if (pendingSnapshot && !postReplace(pendingSnapshot)) navigateToTarget()
+        if (pendingSnapshot && !replacePosted) {
+          if (postReplace(pendingSnapshot)) pendingSnapshot = null
+          else navigateToTarget()
+        }
       } else if (event.data?.type === 'fx0-artifact-painted') {
-        const paintedRev = typeof event.data.revision === 'number' ? event.data.revision : revision
-        if (event.data.sessionId && event.data.sessionId !== sessionId) return
+        if (event.data.sessionId !== sessionId || typeof event.data.revision !== 'number') return
+        const paintedRev = event.data.revision
         if (iframeSrcRef.current === CAPTURE_SHELL_URL) shellReadyRef.current = true
         wrapperSessionRef.current = sessionId
         paintedRef.current = { sessionId, revision: paintedRev }
@@ -481,7 +508,10 @@ export default function DesignCapture({
           return
         }
         pendingSnapshot = snapshot
-        if (shellReadyRef.current && !postReplace(snapshot)) navigateToTarget()
+        if (shellReadyRef.current) {
+          if (postReplace(snapshot)) pendingSnapshot = null
+          else navigateToTarget()
+        }
       })
     } else if (iframeSrcRef.current !== targetUrl) {
       navigateToTarget()
@@ -501,7 +531,7 @@ export default function DesignCapture({
     }
   }, [cid, sessionId, revision, accessAllowed])
 
-  if (!iframeSrc) return null
+  if (!accessAllowed || !iframeSrc) return null
   return (
     <div aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden opacity-0">
       <iframe

@@ -847,6 +847,7 @@ async function frameWatchdog(relay = '') {
       document.visibilityState = state
       if (notify) documentListeners.get('visibilitychange')?.()
     },
+    emit(type, event) { listeners.get(type)?.(event) },
     heartbeat() {
       listeners.get('message')({ source: frame.contentWindow, data: { type: 'heartbeat', token: 'watchdog-test' } })
     },
@@ -882,7 +883,8 @@ test('the preview watchdog tolerates suspended timers before the visibility even
 })
 
 test('the preview watchdog holds a silent design during capture, then resumes recovery', async () => {
-  const frame = await frameWatchdog('holdUntil=5000;')
+  const frame = await frameWatchdog('addEventListener("hold",()=>{holdUntil=5000;});')
+  frame.emit('hold')
   for (let i = 0; i < 10; i++) frame.tick()
   assert.equal(frame.loads, 1, 'capturing must not reload the document being photographed')
   frame.tick()
