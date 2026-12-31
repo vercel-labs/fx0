@@ -38,8 +38,16 @@ import DesignExport from './design-export'
 import { Skeleton } from './ui/skeleton'
 import PreviewPane, { type PreviewSource } from './preview-pane'
 import { CapturePreviews, type CapturePreview } from './capture-preview'
-import DesignCapture, { acknowledgeCapture, type CaptureRequest } from './design-capture'
-import { captureWidth } from '../lib/capture-protocol'
+import DesignCapture, {
+  acknowledgeCapture,
+  captureFrame,
+  invalidateSpeculativeCapture,
+  loadCaptureRuntime,
+  reportCaptureFailure,
+  sendSpeculativeCapture,
+  type CaptureRequest,
+} from './design-capture'
+import { CAPTURE_ACK_DELAY_MS, CAPTURE_HIDDEN_GRACE_MS, CAPTURE_SPEC_DEBOUNCE_MS, captureWidth } from '../lib/capture-protocol'
 import Sidebar from './sidebar'
 import SidebarGestures, { type SidebarGestureControls } from './sidebar-gestures'
 import { Button } from './ui/button'
@@ -282,7 +290,39 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [artifactRevision, setArtifactRevision] = useState(initialState.view.artifactRevision)
   const [designDraft, setDesignDraft] = useState<{ id: string; html: string } | null>(null)
   const [previews, setPreviews] = useState<CapturePreview[]>([])
-  const [captureRequest, setCaptureRequest] = useState<CaptureRequest | null>(null)
+  const [captureQueue, setCaptureQueue] = useState<CaptureRequest[]>([])
+  const captureRequest = captureQueue[0] ?? null
+  const captureQueueRef = useRef<CaptureRequest[]>([])
+  captureQueueRef.current = captureQueue
+  // Tracks the latest painted visible preview so DesignCapture can skip duplicate
+  // /api/artifact-frame fetches on custom widths, and offscreen captures know right
+  // away when a requested width differs from the visible pane.
+  const latestPreviewRef = useRef<{ sessionId: string; revision: number; frame: Window; width: number } | null>(null)
+  const [offscreenWarm, setOffscreenWarm] = useState<{ sessionId: string; revision: number } | null>(null)
+  const seenCaptureCidsRef = useRef<Set<string>>(new Set())
+  const captureAckTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const clearCaptureAckTimer = useCallback((cid: string) => {
+    const timer = captureAckTimersRef.current.get(cid)
+    if (timer) {
+      clearTimeout(timer)
+      captureAckTimersRef.current.delete(cid)
+    }
+  }, [])
+  useEffect(() => {
+    const timers = captureAckTimersRef.current
+    const onPageHide = () => {
+      for (const req of captureQueueRef.current) {
+        void reportCaptureFailure(req, 'capture-failed', { keepalive: true })
+      }
+      captureQueueRef.current = []
+    }
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      window.removeEventListener('pagehide', onPageHide)
+      for (const timer of timers.values()) clearTimeout(timer)
+      timers.clear()
+    }
+  }, [])
   const [viewedRevision, setViewedRevision] = useState<{ sessionId: string; revision: number; latest: number } | null>(null)
   const [activeTurnId, setActiveTurnId] = useState<number | null>(initialState.activeTurnId)
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(initialState.activeTurnStartedAt)
@@ -291,6 +331,105 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   // per chat, so switching to another chat and back doesn't restart it.
   const [activityStarts, setActivityStarts] = useState<ActivityStarts>(() => new Map())
   const [awaiting, setAwaiting] = useState(false)
+  const turnLiveRef = useRef(false)
+  turnLiveRef.current = activeTurnId != null || awaiting
+  // Speculative capture state: keyed by `${sessionId}:${revision}`.
+  const specTokensRef = useRef<Map<string, string>>(new Map())
+  const specUploadedRef = useRef<Set<string>>(new Set())
+  const specInteractedRef = useRef<Set<string>>(new Set())
+  const specTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const specAbortRef = useRef<AbortController | null>(null)
+  const pendingHiddenCapturesRef = useRef<Map<string, { request: CaptureRequest; timer: ReturnType<typeof setTimeout> }>>(new Map())
+  const cancelSpeculative = useCallback(() => {
+    if (specTimerRef.current) { clearTimeout(specTimerRef.current); specTimerRef.current = null }
+    specAbortRef.current?.abort()
+    specAbortRef.current = null
+  }, [])
+  const enqueueCapture = useCallback((request: CaptureRequest) => {
+    const { cid } = request
+    cancelSpeculative()
+    setCaptureQueue((queue) => [...queue, request])
+    // Fast captures finish and upload directly; only send ?ack=1 when still pending
+    // past CAPTURE_ACK_DELAY_MS so normal captures make 1 POST instead of 2.
+    const timer = setTimeout(() => {
+      captureAckTimersRef.current.delete(cid)
+      void acknowledgeCapture(request).then((open) => {
+        if (!open) setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))
+      })
+    }, CAPTURE_ACK_DELAY_MS)
+    captureAckTimersRef.current.set(cid, timer)
+  }, [cancelSpeculative])
+  useEffect(() => {
+    const hidden = pendingHiddenCapturesRef.current
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') {
+        cancelSpeculative()
+        return
+      }
+      if (hidden.size === 0) return
+      const entries = [...hidden.values()]
+      hidden.clear()
+      for (const entry of entries) {
+        clearTimeout(entry.timer)
+        enqueueCapture(entry.request)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      cancelSpeculative()
+      for (const entry of hidden.values()) clearTimeout(entry.timer)
+      hidden.clear()
+    }
+  }, [cancelSpeculative, enqueueCapture])
+  const handlePreviewPainted = useCallback(({ sessionId, revision, frame, width }: { sessionId: string; revision: number; frame: Window; width: number }) => {
+    latestPreviewRef.current = { sessionId, revision, frame, width }
+    if (!turnLiveRef.current || document.visibilityState !== 'visible' || captureQueueRef.current.length > 0) return
+    const key = `${sessionId}:${revision}`
+    const token = specTokensRef.current.get(key)
+    if (!token || specUploadedRef.current.has(key) || specInteractedRef.current.has(key)) return
+    cancelSpeculative()
+    specTimerRef.current = setTimeout(() => {
+      specTimerRef.current = null
+      if (!turnLiveRef.current || document.visibilityState !== 'visible' || captureQueueRef.current.length > 0 || specInteractedRef.current.has(key)) return
+      const controller = new AbortController()
+      specAbortRef.current = controller
+      void captureFrame(frame, `spec-${revision}`, false, controller.signal)
+        .then((reply) => {
+          if (controller.signal.aborted || specInteractedRef.current.has(key)) return
+          return sendSpeculativeCapture(sessionId, revision, token, reply, false).then((ok) => {
+            if (ok) {
+              specUploadedRef.current.add(key)
+              if (specUploadedRef.current.size > 32) specUploadedRef.current.delete(specUploadedRef.current.values().next().value!)
+            }
+          })
+        })
+        .finally(() => {
+          if (specAbortRef.current === controller) specAbortRef.current = null
+        })
+    }, CAPTURE_SPEC_DEBOUNCE_MS)
+  }, [cancelSpeculative])
+  const getPreviewFrame = useCallback((targetSessionId: string, targetRevision: number) => {
+    const latest = latestPreviewRef.current
+    return latest && latest.sessionId === targetSessionId && latest.revision === targetRevision ? latest.frame : null
+  }, [])
+  useEffect(() => {
+    if (latestPreviewRef.current && latestPreviewRef.current.sessionId !== sessionId) latestPreviewRef.current = null
+    setOffscreenWarm((prev) => (prev && prev.sessionId === sessionId ? prev : null))
+  }, [sessionId])
+  useEffect(() => {
+    if (activeTurnId == null && !awaiting && captureQueue.length === 0) setOffscreenWarm(null)
+  }, [activeTurnId, awaiting, captureQueue.length])
+  const handlePreviewInteracted = useCallback((sessionId: string, revision: number) => {
+    const key = `${sessionId}:${revision}`
+    specInteractedRef.current.add(key)
+    if (specInteractedRef.current.size > 32) specInteractedRef.current.delete(specInteractedRef.current.values().next().value!)
+    cancelSpeculative()
+    if (specUploadedRef.current.delete(key)) {
+      const token = specTokensRef.current.get(key)
+      if (token) invalidateSpeculativeCapture(sessionId, revision, token)
+    }
+  }, [cancelSpeculative])
   // The server accepted the awaited prompt: it is stored and its turn is
   // starting, so the activity line says "thinking" before turn_start arrives.
   const [sendAccepted, setSendAccepted] = useState(false)
@@ -403,6 +542,12 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
   const [previewChosen, setPreviewChosen] = useState(true)
   const [wide, setWide] = useState(true)
   const previewOpen = previewChosen || wide
+  const isOffscreenCapture = captureRequest != null && (captureRequest.offscreen || !previewOpen)
+  useEffect(() => {
+    if (isOffscreenCapture && captureRequest) {
+      setOffscreenWarm({ sessionId: captureRequest.sessionId, revision: captureRequest.revision })
+    }
+  }, [isOffscreenCapture, captureRequest?.sessionId, captureRequest?.revision]) // eslint-disable-line react-hooks/exhaustive-deps
   const [startedTurns, setStartedTurns] = useState<Set<number>>(initialState.startedTurns)
   const [streamStartSeq, setStreamStartSeq] = useState(initialState.lastSeq)
   const [switchingTo, setSwitchingTo] = useState<string | null>(null)
@@ -696,6 +841,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         setDesignDraft(next.draft)
         if (next.draft && lastDraftId.current !== next.draft.id) {
           lastDraftId.current = next.draft.id
+          void loadCaptureRuntime()
           if (wideViewport.current) setPreviewVisibility(true)
         }
         return
@@ -730,6 +876,12 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
       }
 
       if (item.type === 'artifact' && item.artifactRevision != null) {
+        void loadCaptureRuntime()
+        if (item.captureToken) {
+          const specKey = `${sourceSessionId}:${item.artifactRevision}`
+          specTokensRef.current.set(specKey, item.captureToken)
+          if (specTokensRef.current.size > 32) specTokensRef.current.delete(specTokensRef.current.keys().next().value!)
+        }
         if (wideViewport.current) {
           setPreviewVisibility(true)
         } else {
@@ -737,27 +889,43 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
         }
       }
       if (item.type === 'heartbeat') return
-      // screenshot_design asks every tab; only a visible one can paint the design, so only it
-      // takes the request. It acknowledges at once, alongside the capture; a capture that is no
-      // longer open (an event replayed after a reconnect) answers false and is dropped.
+      // screenshot_design asks every tab. Visible tabs enqueue immediately; hidden tabs hold
+      // briefly in case the user switches back, then report tab-hidden instead of burning 5s.
       if (item.type === 'capture') {
-        if (item.cid && document.visibilityState === 'visible') {
-          // A requested width goes to the hidden copy at that width: the preview shows its own.
+        if (item.cid) {
+          const seen = seenCaptureCidsRef.current
+          if (seen.has(item.cid)) return
+          seen.add(item.cid)
+          if (seen.size > 64) seen.delete(seen.values().next().value!)
+          const cid = item.cid
+          void loadCaptureRuntime()
           const width = captureWidth(item.captureWidth)
           const { turnId, toolCallId } = item
+          const knownPreview = latestPreviewRef.current
+          const knownMismatch = !!(width && knownPreview && knownPreview.sessionId === sourceSessionId && knownPreview.width > 0 && Math.abs(knownPreview.width - width) > 1)
           const request: CaptureRequest = {
             onAccepted(images) {
               if (!privateAccess.current || !toolCallId || turnId == null) return
               // Keep at most eight captures (4.7 MiB of encoded images) in this tab.
               setPreviews((previous) => [...previous.slice(-7), { sessionId: sourceSessionId, turnId, toolCallId, images }])
             },
-            cid: item.cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
-            ...(width ? { width, offscreen: true } : {}),
+            onSettled: () => clearCaptureAckTimer(cid),
+            cid, sessionId: sourceSessionId, revision: item.artifactRevision ?? 0, full: item.captureFull === true, receivedAt: Date.now(),
+            ...(item.captureToken ? { token: item.captureToken } : {}),
+            ...(width ? { width } : {}),
+            ...(knownMismatch ? { offscreen: true } : {}),
           }
-          setCaptureRequest(request)
-          void acknowledgeCapture(request).then((open) => {
-            if (!open) setCaptureRequest((current) => (current?.cid === request.cid ? null : current))
-          })
+          if (knownMismatch) setOffscreenWarm({ sessionId: sourceSessionId, revision: request.revision })
+          if (document.visibilityState === 'visible') {
+            enqueueCapture(request)
+          } else {
+            const timer = setTimeout(() => {
+              pendingHiddenCapturesRef.current.delete(cid)
+              if (document.visibilityState === 'visible') enqueueCapture(request)
+              else void reportCaptureFailure(request, 'tab-hidden', { keepalive: true })
+            }, CAPTURE_HIDDEN_GRACE_MS)
+            pendingHiddenCapturesRef.current.set(cid, { request, timer })
+          }
         }
         return
       }
@@ -2182,17 +2350,32 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
                 intro={view.snapshot.transcript.entries.length === 0}
                 onClose={closePreview}
                 capture={captureRequest && !captureRequest.offscreen && captureRequest.sessionId === view.sessionId ? captureRequest : null}
-                onCaptureDone={(cid, answered) => setCaptureRequest((current) =>
-                  current?.cid !== cid ? current : answered ? null : { ...current, offscreen: true })}
+                onPainted={handlePreviewPainted}
+                onInteracted={handlePreviewInteracted}
+                onCaptureDone={(cid, answered) => {
+                  if (answered) clearCaptureAckTimer(cid)
+                  else {
+                    const current = captureQueueRef.current.find((entry) => entry.cid === cid)
+                    if (current) setOffscreenWarm({ sessionId: current.sessionId, revision: current.revision })
+                  }
+                  setCaptureQueue((queue) => answered
+                    ? queue.filter((entry) => entry.cid !== cid)
+                    : queue.map((entry) => (entry.cid === cid ? { ...entry, offscreen: true } : entry)))
+                }}
               />
             ))}
           </>
         )}
-        {captureRequest && (captureRequest.offscreen || !previewOpen) && (
+        {(captureRequest && (captureRequest.offscreen || !previewOpen) || (offscreenWarm && offscreenWarm.sessionId === sessionId)) && (
           <DesignCapture
-            key={captureRequest.cid}
-            request={captureRequest}
-            onDone={(cid) => setCaptureRequest((current) => (current?.cid === cid ? null : current))}
+            request={captureRequest && (captureRequest.offscreen || !previewOpen) ? captureRequest : null}
+            warmTarget={offscreenWarm}
+            getPreviewFrame={getPreviewFrame}
+            accessAllowed={!authBlocked && signOutStatus == null}
+            onDone={(cid) => {
+              clearCaptureAckTimer(cid)
+              setCaptureQueue((queue) => queue.filter((entry) => entry.cid !== cid))
+            }}
           />
         )}
       </main>

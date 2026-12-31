@@ -93,6 +93,9 @@ test('anything malformed, mislabeled, oversized or unsupported is refused with t
   // Non-zero padding bits decode to the same bytes but are not the canonical encoding.
   assert.ok(PNG.toString('base64').endsWith('g=='))
   refuse([{ type: 'image', data: PNG.toString('base64').replace(/g==$/, 'h=='), mimeType: 'image/png' }], 'image 1 is not valid base64')
+  const gifB64 = Buffer.concat([GIF, Buffer.from([0, 0])]).toString('base64')
+  assert.ok(gifB64.endsWith('A=') && !gifB64.endsWith('=='))
+  refuse([{ type: 'image', data: gifB64.replace(/A=$/, 'B='), mimeType: 'image/gif' }], 'image 1 is not valid base64')
   refuse([image(PNG, 'image/jpeg')], 'image 1 is not the JPEG it claims to be')
   refuse([image(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), 'image/png')], 'image 1 is not the PNG it claims to be')
   refuse([image(jpeg(0xc0, 640, 480).subarray(0, 24), 'image/jpeg')], 'image 1 is damaged or truncated')

@@ -7,6 +7,8 @@ import babel from 'next/dist/compiled/babel/core.js'
 import presetTypescript from 'next/dist/compiled/babel/preset-typescript.js'
 import presetReact from 'next/dist/compiled/babel/preset-react.js'
 import { AuthError } from '../lib/accounts.ts'
+import { signCaptureToken } from '../lib/capture-token.ts'
+import { clearLocalSpeculativeCaptures, getLocalSpeculativeCapture } from '../lib/speculative-capture.ts'
 
 // External boundaries only: production wrappers, accounts SQL, CSRF policy,
 // route handlers, page and metadata all run unchanged. No network or libfx.
@@ -60,6 +62,7 @@ const mocks = {
     export async function getSessionFromRequest() { return globalThis.securityTest.session ?? {}; }
   `,
   'lib/session.ts': `
+    export const INSTANCE = 'test-instance';
     export const DEFAULT_MODEL = 'test/default';
     export const effectiveModel = host => host.preferredModel ?? 'anthropic/claude-opus-5.5-fast';
     export const effectiveEffort = host => host.preferredEffort ?? 'low';
@@ -114,8 +117,11 @@ const mocks = {
       return { html: s.liveHtml ?? (s.liveRevision === 0 ? null : '<!doctype html><html><head><title>private design</title></head><body>private artifact</body></html>'), revision: s.liveRevision ?? 1 };
     }
     export async function currentSeq(id) { record('seq', id); return 0; }
+    export async function getActiveTurn(id) { record('active-turn', id); return globalThis.securityTest.activeTurn ?? null; }
     export async function acknowledgeCapture(id) { record('capture-ack', id); return true; }
     export async function answerCapture(id, cid, answer) { record('capture-answer', id); globalThis.securityTest.captureAnswer = answer; return true; }
+    export async function writeSpeculativeCaptureRedis() {}
+    export async function deleteSpeculativeCaptureRedis() {}
   `,
   'lib/agent.ts': `
     function effect(name, host) {
@@ -172,7 +178,7 @@ registerHooks({
     if (specifier === 'next/headers') return { url: 'security-test:headers', shortCircuit: true }
     if (specifier === 'next/navigation') return { url: 'security-test:navigation', shortCircuit: true }
     // after() needs a Next request scope; the prompt route's follow-up is recorded instead.
-    if (specifier === 'next/server' && context.parentURL?.endsWith('/app/api/prompt/route.ts')) return { url: 'security-test:next-server', shortCircuit: true }
+    if (specifier === 'next/server' && /\/app\/api\/(prompt|capture)\/route\.ts$/.test(context.parentURL ?? '')) return { url: 'security-test:next-server', shortCircuit: true }
     // connection() needs a Next request scope too; outside one it only has to resolve.
     if (specifier === 'next/server.js' && /\/app\/(page\.tsx|api\/(models|session)\/route\.ts)$/.test(context.parentURL ?? '')) return { url: 'security-test:connection', shortCircuit: true }
     if (specifier.startsWith('.')) {
@@ -429,12 +435,18 @@ test('a tab acknowledges a capture and reports a known failure; an unknown reaso
   }))
   const ack = await post('ack=1')
   assert.equal(ack.status, 200)
+  assert.match(ack.headers.get('server-timing'), /^route;dur=\d+\.\d{2}, authMs;dur=\d+\.\d{2}, storeMs;dur=\d+\.\d{2}$/)
+  assert.equal(ack.headers.get('x-fx0-instance'), 'test-instance')
   assert.deepEqual(await ack.json(), { ok: true })
   assert.ok(s.trace.includes('capture-ack'))
   const failed = await post('failed=too-large')
   assert.deepEqual(await failed.json(), { ok: true })
+  assert.match(failed.headers.get('server-timing'), /storeMs;dur=/)
   assert.deepEqual(s.captureAnswer, { kind: 'failed', reason: 'too-large' })
-  assert.equal((await post('failed=__proto__')).status, 400)
+  const invalid = await post('failed=__proto__')
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.headers.get('server-timing'), null)
+  assert.equal(invalid.headers.get('x-fx0-instance'), null)
   assert.equal((await post('failed=anything')).status, 400)
   const unsized = await post('w=1')
   assert.equal(unsized.status, 411, 'a photo without a length is refused before it is read')
@@ -467,6 +479,20 @@ test('a photo reaches the waiting call; one the route refuses still answers it, 
     assert.equal((await upload(files, undefined, length)).status, status)
     assert.deepEqual(s.captureAnswer, { kind: 'failed', reason }, `a ${status} answers the call`)
   }
+  // Valid raster bytes labeled as text/html (or mismatched raster type) are rejected (fx0/3).
+  for (const spoofedType of ['text/html', 'image/svg+xml', 'image/webp', '']) {
+    s.captureAnswer = null
+    const form = new FormData()
+    form.append('image', new Blob([PNG], { type: spoofedType }))
+    const encoded = new Response(form)
+    const body = await encoded.arrayBuffer()
+    const res = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&cid=${'2'.repeat(8)}-2222-2222-2222-${'2'.repeat(12)}`, {
+      method: 'POST', body,
+      headers: { origin: process.env.APP_URL, 'content-type': encoded.headers.get('content-type'), 'content-length': String(body.byteLength) },
+    }))
+    assert.equal(res.status, 415, `expected 415 for spoofed type ${JSON.stringify(spoofedType)}`)
+    assert.deepEqual(s.captureAnswer, { kind: 'failed', reason: 'refused' })
+  }
 })
 
 test('a capture for an unknown or foreign chat is refused before its body or Redis', async () => {
@@ -477,6 +503,76 @@ test('a capture for an unknown or foreign chat is refused before its body or Red
     assert.deepEqual(s.trace, ['auth', 'owner'])
     assert.deepEqual(s.redisReads, [])
   }
+})
+
+test('a valid capture capability token authorizes POST /api/capture without session auth or Neon owner lookup', async (t) => {
+  const prevSecret = process.env.SESSION_SECRET
+  process.env.SESSION_SECRET = 'c'.repeat(40)
+  t.after(() => { if (prevSecret === undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET = prevSecret })
+  const s = reset()
+  s.session = null
+  const cid = '33333333-3333-3333-3333-333333333333'
+  const cap = signCaptureToken(own, cid, 'capture')
+  assert.ok(cap)
+  const ok = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&cid=${cid}&cap=${encodeURIComponent(cap)}&ack=1`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(ok.status, 200)
+  assert.deepEqual(await ok.json(), { ok: true })
+  assert.ok(!s.trace.includes('auth') && !s.trace.includes('owner'), 'bypassed cookie auth and Neon owner lookup')
+  // Cross-origin request with a valid token is rejected.
+  const evilOrigin = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&cid=${cid}&cap=${encodeURIComponent(cap)}&ack=1`, {
+    method: 'POST', headers: { origin: 'https://evil.example' },
+  }))
+  assert.equal(evilOrigin.status, 403)
+  // Token scoped to own chat cannot upload to foreign chat.
+  const wrongChat = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${foreign}&cid=${cid}&cap=${encodeURIComponent(cap)}&ack=1`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(wrongChat.status, 401)
+})
+
+test('speculative capture upload and invalidation use scoped spec capability tokens', async (t) => {
+  const prevSecret = process.env.SESSION_SECRET
+  process.env.SESSION_SECRET = 'c'.repeat(40)
+  clearLocalSpeculativeCaptures()
+  t.after(() => {
+    clearLocalSpeculativeCaptures()
+    if (prevSecret === undefined) delete process.env.SESSION_SECRET; else process.env.SESSION_SECRET = prevSecret
+  })
+  const s = reset()
+  s.session = null
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+  const form = new FormData()
+  form.append('image', new Blob([PNG], { type: 'image/png' }))
+  const encoded = new Response(form)
+  const body = await encoded.arrayBuffer()
+  const cap = signCaptureToken(own, '3', 'spec')
+  assert.ok(cap)
+  const upload = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&spec=1&rev=3&w=1024&h=768&cap=${encodeURIComponent(cap)}`, {
+    method: 'POST', body,
+    headers: { origin: process.env.APP_URL, 'content-type': encoded.headers.get('content-type'), 'content-length': String(body.byteLength) },
+  }))
+  assert.equal(upload.status, 200)
+  assert.deepEqual(await upload.json(), { ok: true, speculative: true })
+  assert.ok(!s.trace.includes('auth') && !s.trace.includes('owner'))
+  const cached = getLocalSpeculativeCapture(own, 3, false, 1024)
+  assert.ok(cached && cached.images[0].data === PNG.toString('base64'))
+  const autoCached = getLocalSpeculativeCapture(own, 3, false, undefined)
+  assert.ok(autoCached && autoCached.width === 1024)
+  // Invalidate on interaction clears the cached shot.
+  const inv = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&spec=1&invalidate=1&rev=3&cap=${encodeURIComponent(cap)}`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(inv.status, 200)
+  assert.equal(getLocalSpeculativeCapture(own, 3, false, 1024), null)
+  // Missing/invalid spec token is rejected with 403 even with an authenticated session (no invented revisions).
+  s.session = { userId: 'user_a', loginId: 'l'.repeat(32), teamId: 'team_a', teamSlug: 'a', isLoggedIn: true, accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }
+  const noToken = await routes.capture.POST(new Request(`https://fx0.example/api/capture?session=${own}&spec=1&rev=99999`, {
+    method: 'POST', headers: { origin: process.env.APP_URL },
+  }))
+  assert.equal(noToken.status, 403)
+  assert.equal(getLocalSpeculativeCapture(own, 99999, false, undefined), null)
 })
 
 test('the same owner can steer, enqueue or recover a chat after switching teams, with one owner check', async () => {
@@ -674,11 +770,13 @@ test('the browser keeps a preview only when its URL names the revision that is l
   assert.equal(current.headers.get('cache-control'), 'private, no-cache')
   const etag = current.headers.get('etag')
   assert.ok(etag, 'the live revision carries a validator')
-  // A kept copy revalidates through the session check and costs an empty 304.
-  const revalidate = request('artifact-frame', 'GET', own, undefined, 'null')
-  const unchanged = await routes['artifact-frame'].GET(new Request(`${revalidate.url}&v=2`, { headers: { ...Object.fromEntries(revalidate.headers), 'if-none-match': etag } }))
-  assert.equal(unchanged.status, 304)
-  assert.equal(await unchanged.text(), '')
+  // A kept copy revalidates through the session check and costs an empty 304, including weak/list ETags.
+  for (const header of [etag, `W/${etag}`, `"other:1", W/${etag}`]) {
+    const revalidate = request('artifact-frame', 'GET', own, undefined, 'null')
+    const unchanged = await routes['artifact-frame'].GET(new Request(`${revalidate.url}&v=2`, { headers: { ...Object.fromEntries(revalidate.headers), 'if-none-match': header } }))
+    assert.equal(unchanged.status, 304, header)
+    assert.equal(await unchanged.text(), '')
+  }
   // The live design moved on, or the page names none: the bytes may not be v, so nothing is kept.
   for (const query of ['&v=1', '&v=3', '', '&v=abc']) {
     assert.equal((await frame(query)).headers.get('cache-control'), 'private, no-store', query || 'no v')
@@ -701,18 +799,34 @@ test('font previews retry after a transient failure even when the browser sends 
   const fallback = await load()
   assert.equal(fallback.status, 200)
   assert.doesNotMatch(await fallback.text(), /font-family:RecoveredFont/)
-  const oldEtag = fallback.headers.get('etag') ?? `"${own}:2"`
-  s.fontFailure = false
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const recovered = await load(oldEtag)
-    assert.equal(recovered.status, 200, 'never return an early 304 before resolving fonts')
-    assert.match(await recovered.text(), /font-family:RecoveredFont/)
-    assert.equal(recovered.headers.get('etag'), null)
-    assert.equal(recovered.headers.get('cache-control'), 'private, no-store')
-  }
-  assert.equal(s.fontRequests.length, 3)
   assert.equal(fallback.headers.get('etag'), null)
   assert.equal(fallback.headers.get('cache-control'), 'private, no-store')
+  const oldEtag = `"${own}:2"`
+  s.fontFailure = false
+  const recovered = await load(oldEtag)
+  assert.equal(recovered.status, 200, 'never return an early 304 before resolving fonts')
+  assert.match(await recovered.text(), /font-family:RecoveredFont/)
+  const fontEtag = recovered.headers.get('etag')
+  assert.ok(fontEtag && fontEtag !== oldEtag, 'cleanly resolved fonts carry a font-hashed validator')
+  assert.equal(recovered.headers.get('cache-control'), 'private, no-cache')
+  // Matching the font-hashed validator (including weak/list form) returns 304.
+  const cached = await load(`"stale:2", W/${fontEtag}`)
+  assert.equal(cached.status, 304)
+  assert.equal(await cached.text(), '')
+  // When resolved font CSS changes, the old font ETag misses and returns the updated font.
+  s.fontCss = '@font-face{font-family:UpdatedFont;src:url(data:font/woff2;base64,d09GMg==)}'
+  const updated = await load(fontEtag)
+  assert.equal(updated.status, 200)
+  assert.match(await updated.text(), /font-family:UpdatedFont/)
+  assert.notEqual(updated.headers.get('etag'), fontEtag)
+  // A subsequent font failure never returns 304 and drops back to no-store.
+  s.fontFailure = true
+  const failedAgain = await load(updated.headers.get('etag'))
+  assert.equal(failedAgain.status, 200)
+  assert.doesNotMatch(await failedAgain.text(), /font-family:UpdatedFont/)
+  assert.equal(failedAgain.headers.get('etag'), null)
+  assert.equal(failedAgain.headers.get('cache-control'), 'private, no-store')
+  assert.equal(s.fontRequests.length, 5)
 })
 
 test('preview update data names the actual revision, never shares HTML validators, and contains no host bootstrap', async () => {

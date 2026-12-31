@@ -18,11 +18,20 @@ export const CAPTURE_REPLY = 'fx0-artifact-captured'
 /** The tab's part of a capture's trace, sent with the photo as JSON. */
 export const CAPTURE_TIMING_HEADER = 'x-fx0-capture-timing'
 
+/** Trusted raster MIME types accepted for design screenshots (never text/html or image/svg+xml). */
+export const CAPTURE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+export const isCaptureMimeType = (value: unknown): value is string =>
+  typeof value === 'string' && CAPTURE_MIME_TYPES.has(value)
+/** Sanitized pattern for fast-html-to-image fast-path bailout labels. */
+export const CAPTURE_BAILOUT = /^[a-z0-9-]{1,40}$/
+
 /** Where the frame's time went, on the frame's own clock. */
 export interface FrameTiming {
   fontsMs: number
   libraryMs: number
   encodeMs: number
+  phases?: Record<string, number>
+  bailout?: string
 }
 
 /** Why a tab that acknowledged a capture sends no photo. */
@@ -32,6 +41,7 @@ export const CAPTURE_FAILURES = {
   'not-painted': 'the design did not finish painting in time',
   'no-reply': 'the design did not answer the capture request in time',
   'refused': 'the photo the tab sent was refused as not a valid image',
+  'tab-hidden': 'the fx0 tab is hidden behind another tab or window',
 } as const
 export type CaptureFailure = keyof typeof CAPTURE_FAILURES
 
@@ -70,6 +80,14 @@ export const MAX_CAPTURE_BYTES = 600 * 1024
 export const MAX_CAPTURE_TILES = 8
 /** How long the tool call waits for a tab to acknowledge the request before failing. */
 export const CAPTURE_ACK_MS = 5_000
+/** Fast captures skip the extra `?ack=1` POST and send it only after this delay. */
+export const CAPTURE_ACK_DELAY_MS = 1_500
+/** Short settle delay after paint before starting a background speculative capture. */
+export const CAPTURE_SPEC_DEBOUNCE_MS = 60
+/** Maximum age of a speculative screenshot eligible to answer screenshot_design. */
+export const CAPTURE_SPEC_FRESH_MS = 10_000
+/** Grace period before a hidden tab reports tab-hidden instead of waiting the full 5s ack window. */
+export const CAPTURE_HIDDEN_GRACE_MS = 600
 /** The capture library's own limit inside the frame. */
 export const CAPTURE_LIBRARY_MS = 20_000
 /** How long a tab may take to return a photo once it asks the frame. */
@@ -102,8 +120,10 @@ interface ServerTiming {
 
 /**
  * One capture, end to end, in whole milliseconds, as the tool call logs it (capture:trace).
- * Each part is measured on one clock, except delivery, upload and store-and-wake, which
- * compare two machines' clocks; delivery plus upload (networkMs) is exact all the same.
+ * Local durations are measured on one clock. Delivery, upload and store-and-wake are
+ * estimates comparing machines' clocks. networkMs cancels a fixed browser clock offset,
+ * but not differences between the upload and turn servers. It includes transport and
+ * delivery queues, not just wire time; negative one-way estimates can indicate clock skew.
  */
 export function captureTrace(server: ServerTiming, shot: ShotTiming) {
   const ms = (n: number) => Math.round(n)
@@ -121,6 +141,8 @@ export function captureTrace(server: ServerTiming, shot: ShotTiming) {
     fontsMs: frame ? ms(frame.fontsMs) : null,
     libraryMs: frame ? ms(frame.libraryMs) : null,
     encodeMs: frame ? ms(frame.encodeMs) : null,
+    ...(frame?.phases ? { phases: frame.phases } : {}),
+    ...(frame?.bailout ? { bailout: frame.bailout } : {}),
     uploadMs: ms(uploadMs),
     networkMs: ms(deliveryMs + uploadMs),
     authMs: ms(shot.authMs),

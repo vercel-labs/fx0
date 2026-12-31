@@ -8,10 +8,11 @@ import test from 'node:test'
 const journalNames = [
   'answerActiveQuestion', 'appendEvent', 'bindLibfxSession', 'chatOfLibfxSession', 'claimSessionCleanup',
   'awaitCapture', 'clearActiveQuestion', 'closeCapture', 'currentSeq', 'emitLive', 'finishDesignAssetCleanup',
-  'finishSessionCleanup', 'finishTurnWork', 'getActiveQuestion', 'getActiveTurn', 'nextQuestionId', 'openCapture',
+  'finishSessionCleanup', 'finishTurnWork', 'getActiveQuestion', 'getActiveTurn', 'nextQuestionId', 'openAndEmitCapture', 'openCapture',
   'pendingDesignAssetCleanups', 'projectEvents', 'projectedCursor', 'publishDesignArtifact',
-  'queueDesignAssetCleanup', 'readDesignArtifact', 'readDesignAssets', 'readDesignMd', 'readEvents',
-  'readPreviewWaits', 'readSession', 'readSessionView', 'readTurnWork', 'recordDesignAssets', 'recordPreviewWait',
+  'queueDesignAssetCleanup', 'readArtifactRevision', 'readDesignArtifact', 'readDesignAssets', 'readDesignMd', 'readEvents',
+  'readPreviewWaits', 'readSession', 'readSessionView', 'readSpeculativeCaptureRedis', 'readTurnWork', 'recordDesignAssets', 'recordPreviewWait',
+  'writeSpeculativeCaptureRedis', 'deleteSpeculativeCaptureRedis',
   'releaseDesignAssets', 'releaseSessionCleanup', 'renewSessionCleanup', 'reserveDesignAssets',
   'setActiveQuestion', 'submitPrompt', 'takeAnswer', 'updateSession',
 ]
@@ -689,6 +690,7 @@ test('the projector copies a turn once however many follow it, then records its 
   const kinds = f.events.map((item) => item.type)
   assert.deepEqual(kinds, ['turn_start', 'text', 'tool_start', 'tool_end', 'done'])
   assert.equal(f.events[1].delta, 'Making it teal.')
+  assert.equal(f.events[2].toolCallId, 'c1')
   assert.equal(f.events[4].id, 4)
   const history = f.calls.filter((call) => call[0] === 'history')
   assert.equal(history.length, 1)

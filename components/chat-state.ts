@@ -250,6 +250,7 @@ export function applyStreamItem(entries: ChatEntry[], item: StreamItem): ChatEnt
         name: item.name ?? 'tool',
         command: item.command,
         callId: item.callId,
+        ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         toolStatus: 'running',
         startedAt: item.at,
       },
@@ -260,7 +261,11 @@ export function applyStreamItem(entries: ChatEntry[], item: StreamItem): ChatEnt
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index]
       if (entry.type !== 'tool' || entry.toolStatus !== 'running') continue
-      const callMatches = item.callId != null ? entry.callId === item.callId : !item.name || entry.name === item.name
+      const callMatches = item.callId != null
+        ? entry.callId === item.callId
+        : item.toolCallId != null && entry.toolCallId != null
+          ? entry.toolCallId === item.toolCallId
+          : !item.name || entry.name === item.name
       if (!callMatches) continue
       const next = [...entries]
       next[index] = {

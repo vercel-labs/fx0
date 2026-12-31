@@ -91,6 +91,34 @@ export interface DesignFrameCapture {
   script?: (readyToken: string) => string
 }
 
+const BOOTSTRAP_TOKEN = 'fx0-bootstrap-token'
+const RUNTIME_TOKEN = 'fx0-runtime-token'
+
+// Escape only sequences that can leave HTML5's script data state (</, <!--) or
+// close a script-data comment (-->), avoiding inflating every HTML "<" by 5 bytes.
+function scriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/<\/|<!--|-->/g, (match) =>
+    match[0] === '<' ? `\\u003c${match.slice(1)}` : '--\\u003e')
+}
+
+const MAX_PREPARED_HTML_LENGTH = MAX_RENDER_HTML_LENGTH + Math.ceil((MAX_EMBEDDED_IMAGE_BYTES * 4) / 3) + 65536
+
+const CHILD_BOOTSTRAP = scriptJson(designArtifactBootstrap(BOOTSTRAP_TOKEN))
+const CHILD_BOOTSTRAP_TARGET = scriptJson(JSON.stringify(BOOTSTRAP_TOKEN))
+const CHILD_CSP = scriptJson(`<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(DESIGN_ARTIFACT_EMBEDDED_CSP)}">`)
+const UPDATER_SOURCE = scriptJson(previewUpdateRuntime.toString())
+const RUNTIME_TARGET = scriptJson(JSON.stringify(RUNTIME_TOKEN))
+const serializedCaptureRuntimes = new WeakMap<(readyToken: string) => string, string>()
+
+function serializedCaptureRuntime(script: (readyToken: string) => string): string {
+  let cached = serializedCaptureRuntimes.get(script)
+  if (cached === undefined) {
+    cached = scriptJson(script(RUNTIME_TOKEN))
+    serializedCaptureRuntimes.set(script, cached)
+  }
+  return cached
+}
+
 // The page artifact-frame serves under designFrameCsp(): it frames the prepared design
 // and relays its heartbeat, paint and link messages to the app. Each image marker in the
 // design becomes its image, loaded from `src` (cached by the browser across revisions),
@@ -102,20 +130,20 @@ export function designFrameHtml(preparedArtifact: string, readyToken: string, im
   // The design reaches its frame as a blob: URL the wrapper makes from this string,
   // not as a data: URL: browsers refuse data: URLs past 2 MiB, which embedded images
   // reach. A blob: document is local like data:, so it inherits this wrapper's CSP and
-  // resolves no relative URLs against fx0. "<" is escaped so the string cannot end the script.
-  const serializedArtifact = JSON.stringify(preparedArtifact).replace(/</g, '\\u003c')
-  const serializedReadyToken = JSON.stringify(readyToken)
-  const serializedImages = JSON.stringify(images).replace(/</g, '\\u003c')
-  const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c')
-  const bootstrapToken = 'fx0-bootstrap-token'
-  const childBootstrap = scriptJson(designArtifactBootstrap(bootstrapToken))
-  const childCsp = scriptJson(`<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(DESIGN_ARTIFACT_EMBEDDED_CSP)}">`)
-  const updater = scriptJson(previewUpdateRuntime.toString())
+  // resolves no relative URLs against fx0. When `preview` is supplied, `design` and
+  // `images` are unused; `sourceHtml` is also omitted on the wire when equal to `renderHtml`.
+  const hasPreview = preview != null
+  const serializedArtifact = hasPreview ? 'null' : scriptJson(preparedArtifact)
+  const serializedReadyToken = scriptJson(readyToken)
+  const serializedImages = hasPreview ? '[]' : scriptJson(images)
+  const wirePreview = !hasPreview
+    ? null
+    : preview.sourceHtml === preview.renderHtml
+      ? { protocol: preview.protocol, sessionId: preview.sessionId, revision: preview.revision, renderHtml: preview.renderHtml, images: preview.images }
+      : preview
   // Built once with a placeholder token, then bound in the browser to each child's token: a
   // child rebuilt by a restore must not keep the token of the document it replaced.
-  const runtimeToken = 'fx0-runtime-token'
-  const runtimeJs = capture?.script ? scriptJson(capture.script(runtimeToken)) : 'null'
-  const runtimeTarget = scriptJson(JSON.stringify(runtimeToken))
+  const runtimeJs = hasPreview && capture?.script ? serializedCaptureRuntime(capture.script) : 'null'
   // The wrapper paints nothing of its own, so a design that has not painted yet
   // shows the app's background. Sharing the app's color scheme keeps it
   // transparent; a design that sets no background still gets the browser's white.
@@ -132,7 +160,8 @@ export function designFrameHtml(preparedArtifact: string, readyToken: string, im
 <script>
 const design=${serializedArtifact};
 const images=${serializedImages};
-const preview=${scriptJson(preview ?? null)};
+const preview=${scriptJson(wirePreview)};
+if(preview&&preview.sourceHtml===undefined)preview.sourceHtml=preview.renderHtml;
 let artifact=null;
 let token=${serializedReadyToken};
 let documentId=token;
@@ -141,6 +170,7 @@ let pending=null;
 let hotReady=false;
 let hasPainted=false;
 let hasLoaded=false;
+let replaced=false;
 const frame=document.createElement('iframe');
 frame.title='Interactive design artifact';
 frame.setAttribute('sandbox','allow-scripts');
@@ -164,16 +194,18 @@ const restore=()=>{
   if(!current)return;
   if(pending)finish(pending,'reload','document-restarted');
   hotReady=hasPainted=false;readySignals=consumedSignals=0;lastHeartbeat=Date.now();
-  let html=current.renderHtml;
+  const html=current.renderHtml;
+  const parts=[html];
   if(preview){
     documentId=token=crypto.randomUUID();
-    const seed={sessionId:preview.sessionId,revision:current.revision,sourceHtml:current.sourceHtml,renderHtml:html,documentId,parentOrigin:location.origin,token};
-    const bootstrap=${childBootstrap}.replace(${scriptJson(JSON.stringify(bootstrapToken))},JSON.stringify(token));
-    const runtime=captureRuntimeJs?captureRuntimeJs.replaceAll(${runtimeTarget},JSON.stringify(token)):'';
-    html='<!doctype html>'+${childCsp}+bootstrap+runtime+'<script>('+${updater}+')('+safe(seed)+')</scr'+'ipt>'+html.slice('<!doctype html>'.length);
+    const seed={sessionId:preview.sessionId,revision:current.revision,...(current.sourceHtml===html?{}:{sourceHtml:current.sourceHtml}),renderHtml:html,documentId,parentOrigin:location.origin,token};
+    const bootstrap=${CHILD_BOOTSTRAP}.replace(${CHILD_BOOTSTRAP_TARGET},JSON.stringify(token));
+    const runtime=captureRuntimeJs?captureRuntimeJs.replaceAll(${RUNTIME_TARGET},JSON.stringify(token)):'';
+    parts.length=0;
+    parts.push('<!doctype html>',${CHILD_CSP},bootstrap,runtime,'<script>(s=>{if(s.sourceHtml===undefined)s.sourceHtml=s.renderHtml;(',${UPDATER_SOURCE},')(s)})(',safe(seed),')</scr','ipt>',html.slice('<!doctype html>'.length));
   }
   const previous=artifact;
-  artifact=URL.createObjectURL(new Blob([html],{type:'text/html;charset=utf-8'}));
+  artifact=URL.createObjectURL(new Blob([...parts],{type:'text/html;charset=utf-8'}));
   frame.src=artifact;
   if(previous)URL.revokeObjectURL(previous);
 };
@@ -185,6 +217,20 @@ addEventListener('message',event=>{
   const data=event.data;
   if(event.source===parent&&event.origin===location.origin&&preview){
     if(data?.type==='fx0-preview-status'&&data.protocol===1){if(hasPainted)painted();return;}
+    if(data?.type==='fx0-preview-snapshot'&&data.protocol===1&&typeof data.requestId==='string'&&data.requestId&&data.requestId.length<=128){
+      if(current&&current.revision===data.revision&&current.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}){
+        parent.postMessage({type:'fx0-preview-snapshot-reply',protocol:1,requestId:data.requestId,sessionId:preview.sessionId,revision:current.revision,sourceHtml:current.sourceHtml,renderHtml:current.renderHtml},location.origin);
+      }
+      return;
+    }
+    if(data?.type==='fx0-preview-replace'&&data.protocol===1&&data.sessionId===preview.sessionId&&Number.isSafeInteger(data.revision)&&data.revision>0&&typeof data.sourceHtml==='string'&&new TextEncoder().encode(data.sourceHtml).length<=${MAX_DESIGN_ARTIFACT_BYTES}&&typeof data.renderHtml==='string'&&data.renderHtml.length<=${MAX_PREPARED_HTML_LENGTH}&&/^<!doctype html>/i.test(data.renderHtml)){
+      replaced=true;
+      initialController.abort();
+      current={sourceHtml:data.sourceHtml,renderHtml:data.renderHtml,revision:data.revision};
+      restore();
+      if(!frame.isConnected)document.querySelector('#frame-root').append(frame);
+      return;
+    }
     if(!data||data.protocol!==1||data.documentId!==documentId||typeof data.requestId!=='string'||!data.requestId||data.requestId.length>128)return;
     if(data.type==='fx0-preview-cancel'){
       if(pending&&pending.requestId===data.requestId&&pending.phase==='prepare')finish(pending,'error','cancelled');
@@ -220,6 +266,7 @@ addEventListener('message',event=>{
   }
   // Paint and link messages are observations, never authority to fetch or mutate the host.
   if(data.type==='painted'){hasPainted=true;painted();}
+  if(data.type==='interacted'&&preview&&current){parent.postMessage({type:'fx0-artifact-interacted',protocol:1,sessionId:preview.sessionId,revision:current.revision},location.origin);}
   if(data.type==='open'&&typeof data.url==='string'&&navigator.userActivation?.isActive!==false){
     parent.postMessage({type:'fx0-artifact-open',url:data.url},location.origin);
   }
@@ -282,7 +329,7 @@ let disposed=false;
 addEventListener('pagehide',()=>{disposed=true;initialController.abort();if(pending)finish(pending,'error','unmounted');if(artifact)URL.revokeObjectURL(artifact);});
 const initial=preview??{renderHtml:design,sourceHtml:design,revision:0,images};
 prepare(initial,initialController).then(renderHtml=>{
-  if(disposed)return;
+  if(disposed||replaced)return;
   current={sourceHtml:initial.sourceHtml,renderHtml,revision:initial.revision};
   restore();
   document.querySelector('#frame-root').append(frame);
@@ -297,9 +344,12 @@ function designArtifactBootstrap(readyToken?: string): string {
   // (see app/api/artifact-frame): the app shows the address and opens it only on the
   // user's own click there, instead of the design navigating the preview away.
   const heartbeat = readyToken
-    ? `const token=${JSON.stringify(readyToken)};const send=type=>parent.postMessage({type,token},"*");send("heartbeat");setInterval(()=>send("heartbeat"),500);addEventListener("load",()=>{send("ready");requestAnimationFrame(()=>requestAnimationFrame(()=>send("painted")))},{once:true});addEventListener("click",event=>{const link=event.target instanceof Element&&event.target.closest("a[href]");const url=link?link.getAttribute("href")||"":"";if(/^https:/i.test(url)){event.preventDefault();parent.postMessage({type:"open",token,url},"*")}},true);`
+    ? `const token=${JSON.stringify(readyToken)};const send=type=>parent.postMessage({type,token},"*");send("heartbeat");setInterval(()=>send("heartbeat"),500);addEventListener("load",()=>{send("ready");requestAnimationFrame(()=>requestAnimationFrame(()=>send("painted")))},{once:true});let _int=false;const _markInt=()=>{if(_int)return;_int=true;send("interacted");};for(const ev of ["pointerdown","keydown","wheel","input"])addEventListener(ev,_markInt,{capture:true,passive:true,once:true});addEventListener("click",event=>{const link=event.target instanceof Element&&event.target.closest("a[href]");const url=link?link.getAttribute("href")||"":"";if(/^https:/i.test(url)){event.preventDefault();parent.postMessage({type:"open",token,url},"*")}},true);`
     : ''
-  return `<script>(()=>{for(const name of ["RTCPeerConnection","webkitRTCPeerConnection","RTCIceGatherer"]){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,configurable:false})}catch{}}${heartbeat}})()</script>`
+  // Epoch-gated pause/resume for requestAnimationFrame so screenshot capture can suspend
+  // live animation loops (which stall rasterization/encoding) and resume them cleanly.
+  const rafControl = `const _raf=requestAnimationFrame.bind(globalThis),_caf=cancelAnimationFrame.bind(globalThis);let _re=0,_rp=false,_rq=[],_rid=0;const _rm=new Map();Object.defineProperty(globalThis,"__fx0RafPause",{value(p){if(p){if(!_rp){_rp=true;_re++;}}else if(_rp){_rp=false;const q=_rq;_rq=[];for(const[id,cb]of q){if(_rm.delete(id))_raf(cb);}}},configurable:false,writable:false});globalThis.requestAnimationFrame=cb=>{const id=++_rid,e=_re;const n=_raf(ts=>{_rm.delete(id);if(_rp&&e<_re){_rm.set(id,0);_rq.push([id,cb]);return;}cb(ts);});_rm.set(id,n);return id;};globalThis.cancelAnimationFrame=id=>{const n=_rm.get(id);if(n!==undefined){_rm.delete(id);if(n)_caf(n);}};`
+  return `<script>(()=>{for(const name of ["RTCPeerConnection","webkitRTCPeerConnection","RTCIceGatherer"]){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,configurable:false})}catch{}}${rafControl}${heartbeat}})()</script>`
 }
 
 function escapeAttribute(value: string): string {
@@ -639,11 +689,19 @@ const GOOGLE_FONTS_IMPORT = /@import\s+(?:url\(\s*(["']?)([^"'()\s]+)\1\s*\)|(["
 function googleFontReferences(html: string) {
   const urls: string[] = []
   const edits: (SourceRange & { text: string })[] = []
-  let firstStyle: SourceRange | null = null
-  let headEnd = -1
+  let insertAt = -1
+  let inHead = false
   const add = (url: string) => { if (!urls.includes(url) && urls.length < MAX_FONT_STYLESHEETS) urls.push(url) }
   for (const tag of parseOpeningTags(html)) {
-    if (tag.name === 'head' && headEnd < 0) headEnd = tag.range.end
+    if (tag.name === 'head' && insertAt < 0) {
+      insertAt = tag.range.end
+      inHead = true
+    } else if (inHead && (tag.name === 'body' || tag.name === 'template')) {
+      inHead = false
+    } else if (inHead && tag.name === 'meta' && tag.attributes.has('charset')) {
+      // Keep <meta charset> inside HTML5's 1024-byte prescan window for offline exports.
+      insertAt = tag.range.end
+    }
     const link = googleFontsLink(tag)
     const href = tag.valueRanges.get('href')
     if (link != null && href) {
@@ -651,12 +709,6 @@ function googleFontReferences(html: string) {
       edits.push({ ...href, text: '""' })
     }
     if (tag.content) {
-      const media = decodeAttribute(tag.attributes.get('media') ?? '').trim().toLowerCase()
-      const type = decodeAttribute(tag.attributes.get('type') ?? '').trim().toLowerCase()
-      // Font faces must remain available on screen, in captures and in exported files.
-      if ((!media || media === 'all') && (!type || type === 'text/css') && !tag.attributes.has('disabled') && !tag.attributes.has('title')) {
-        firstStyle ??= tag.content
-      }
       const css = html.slice(tag.content.start, tag.content.end)
       for (const match of css.matchAll(GOOGLE_FONTS_IMPORT)) {
         const url = googleFontsStylesheetUrl(match[2] ?? match[4])
@@ -667,7 +719,7 @@ function googleFontReferences(html: string) {
       }
     }
   }
-  return { urls, edits, firstStyle, headEnd }
+  return { urls, edits, insertAt }
 }
 
 export function googleFontStylesheets(html: string): string[] {
@@ -675,15 +727,15 @@ export function googleFontStylesheets(html: string): string[] {
 }
 
 // A prepared copy without its Google Fonts references, with `css` (their embedded faces,
-// from lib/google-fonts.ts) in the first unconditional CSS <style>, or a new one at
-// the top of <head> when none is suitable. A new element may require a full preview
-// reload instead of a hot update; never weaken the authored style's restrictions.
+// from lib/google-fonts.ts) placed in a dedicated unconditional <style data-fx0-fonts>
+// inside <head> (after <meta charset> if present). Keeping fonts out of authored <style>
+// elements avoids re-serializing up to 768 KiB of @font-face CSS on every hot edit and
+// ensures faces never inherit a conditional, disabled, alternate or non-CSS style.
 export function inlineGoogleFonts(html: string, css: string): string {
-  const { urls, edits, firstStyle, headEnd } = googleFontReferences(html)
+  const { urls, edits, insertAt } = googleFontReferences(html)
   // The faces are fx0's own serialization; anything that could close the element is dropped.
-  if (urls.length && css && !css.includes('<')) {
-    if (firstStyle) edits.push({ start: firstStyle.start, end: firstStyle.start, text: css })
-    else if (headEnd >= 0) edits.push({ start: headEnd, end: headEnd, text: `<style>${css}</style>` })
+  if (urls.length && css && !css.includes('<') && insertAt >= 0) {
+    edits.push({ start: insertAt, end: insertAt, text: `<style data-fx0-fonts>${css}</style>` })
   }
   return edits.length ? applyEdits(html, edits) : html
 }

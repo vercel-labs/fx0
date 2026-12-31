@@ -64,6 +64,8 @@ export default function PreviewPane({
   onClose,
   capture = null,
   onCaptureDone,
+  onPainted,
+  onInteracted,
 }: {
   source: PreviewSource
   // A past revision opened from the transcript's "View" link, never the latest; null is the latest.
@@ -79,7 +81,15 @@ export default function PreviewPane({
   capture?: CaptureRequest | null
   // Whether this preview answered (a photo or a failure); when not, the hidden copy should.
   onCaptureDone?: (cid: string, answered: boolean) => void
+  // Called when the live (non-historical) preview paints or applies a hot update.
+  onPainted?: (info: { sessionId: string; revision: number; frame: Window; width: number }) => void
+  // Called once after the user interacts with the live preview document.
+  onInteracted?: (sessionId: string, revision: number) => void
 }) {
+  const paintedCb = useRef(onPainted)
+  paintedCb.current = onPainted
+  const interactedCb = useRef(onInteracted)
+  interactedCb.current = onInteracted
   const scope = JSON.stringify([source.sessionId, viewing, accessAllowed])
   const currentScope = useRef(scope)
   currentScope.current = scope
@@ -124,6 +134,8 @@ export default function PreviewPane({
     const initial = initialDisplay.current?.scope === scope ? initialDisplay.current : null
     if (!initial) initialDisplay.current = null
     const slots: [PreviewSlot | null, PreviewSlot | null] = [initial?.slots[0] ? { ...initial.slots[0] } : null, null]
+    const lastMountUrl: [string | null, string | null] = [slots[0]?.mountUrl ?? null, null]
+    let bustNext = false
     let front = initial?.front ?? null
     let desired = slots[0]?.requestedRevision ?? 0
     let error: string | null = null
@@ -199,11 +211,15 @@ export default function PreviewPane({
         return
       }
       const index = front == null ? 0 : 1 - front
-      // Never reuse a URL as evidence of document identity, including after a hot
-      // patch. A distinct mount URL also rejects queued messages from the old page
-      // in this slot's (stable) WindowProxy.
+      const base = urlFor(revision)
+      // Keep the revision URL cacheable for normal loads; append a distinct mount
+      // token on explicit retries or when a slot would repeat its previous URL so
+      // the iframe reloads and rejects queued messages from the old page.
+      const mountUrl = bustNext || lastMountUrl[index] === base ? `${base}&mount=${crypto.randomUUID()}` : base
+      bustNext = false
+      lastMountUrl[index] = mountUrl
       slots[index] = {
-        mountUrl: `${urlFor(revision)}&mount=${crypto.randomUUID()}`,
+        mountUrl,
         requestedRevision: revision, appliedRevision: null, documentId: null, updateReady: false,
       }
       loading = index
@@ -220,7 +236,15 @@ export default function PreviewPane({
         return
       }
       // A legacy wrapper can confirm a full load, but cannot advertise hot updates.
-      if (shown && (shown.appliedRevision ?? shown.requestedRevision) >= desired) return
+      if (shown && (shown.appliedRevision ?? shown.requestedRevision) >= desired) {
+        bustNext = false
+        return
+      }
+      if (shown && (viewing != null || !shown.updateReady || !shown.documentId)) {
+        loadFull(desired)
+        return
+      }
+      bustNext = false
       const next: PreviewAttempt = {
         revision: desired, controller: new AbortController(), timer: null,
         requestId: crypto.randomUUID(), posted: null,
@@ -304,12 +328,14 @@ export default function PreviewPane({
         front = null
         desired = 0
         error = null
+        bustNext = false
         initialDisplay.current = null
         publish()
         return
       }
       const newest = viewing == null ? Math.max(desired, target) : target
       if (newest === desired && !again) return
+      if (again) bustNext = true
       desired = newest
       error = null
       if (attempt?.posted) {
@@ -347,6 +373,12 @@ export default function PreviewPane({
         setLinkRequest((current) => current ?? { scope, url })
         return
       }
+      if (data.type === 'fx0-artifact-interacted') {
+        if (index === front && viewing == null && data.protocol === PREVIEW_PROTOCOL && data.sessionId === sessionId && typeof data.revision === 'number') {
+          interactedCb.current?.(sessionId, data.revision)
+        }
+        return
+      }
       if (data.type === 'fx0-preview-error') {
         // Only the frame being loaded can fail the preview; a shown design keeps its place.
         if (index !== loading || data.protocol !== PREVIEW_PROTOCOL || !isPreviewErrorStatus(data.status)) return
@@ -368,8 +400,13 @@ export default function PreviewPane({
           slot.appliedRevision = Math.max(slot.appliedRevision ?? 0, data.revision)
           error = null
           publish()
+          if (viewing == null) {
+            const el = frames.current[index]
+            if (el?.contentWindow) paintedCb.current?.({ sessionId, revision: slot.appliedRevision, frame: el.contentWindow, width: Math.round(el.getBoundingClientRect().width) })
+          }
           void pump()
         } else if (data.status === 'reload') {
+          slot.updateReady = false
           // Read latest again: a newer publish can have arrived during preparation.
           loadFull(Math.max(desired, data.revision))
         } else if (superseded) {
@@ -414,6 +451,10 @@ export default function PreviewPane({
       }
       error = null
       publish()
+      if (viewing == null && !legacy && index === front) {
+        const el = frames.current[index]
+        if (el?.contentWindow) paintedCb.current?.({ sessionId, revision, frame: el.contentWindow, width: Math.round(el.getBoundingClientRect().width) })
+      }
       void pump()
     }
     window.addEventListener('message', onMessage)
@@ -445,6 +486,7 @@ export default function PreviewPane({
   // the design on screen. Never capture a frame retained from another scope.
   const captureDone = useRef(onCaptureDone)
   captureDone.current = onCaptureDone
+  const captureAbort = useRef<AbortController | null>(null)
   const waitingCapture = useRef<{ request: CaptureRequest; timer: ReturnType<typeof setTimeout>; loading: boolean } | null>(null)
   const settleCapture = (request: CaptureRequest): boolean => {
     if (waitingCapture.current?.request !== request) return false
@@ -462,7 +504,11 @@ export default function PreviewPane({
     if (!capture) return
     const request = capture
     waitingCapture.current = { request, timer: setTimeout(() => handOffCapture(request), CAPTURE_PREVIEW_START_MS), loading: false }
-    return () => handOffCapture(request)
+    return () => {
+      captureAbort.current?.abort()
+      captureAbort.current = null
+      handOffCapture(request)
+    }
   }, [capture?.cid, scope]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const waiting = waitingCapture.current
@@ -471,8 +517,12 @@ export default function PreviewPane({
     if (!accessAllowed || !current || request.sessionId !== source.sessionId || viewing != null) return handOffCapture(request)
     const index = slots.findIndex((slot) => slot?.appliedRevision === request.revision)
     const frame = index < 0 ? null : frames.current[index]
+    if (!frame && source.revision > request.revision) return handOffCapture(request)
     if (!frame && source.revision !== request.revision) return
-    if (frame && frame.getBoundingClientRect().width < 1) return handOffCapture(request)
+    if (frame) {
+      const rectWidth = Math.round(frame.getBoundingClientRect().width)
+      if (rectWidth < 1 || (request.width && Math.abs(rectWidth - request.width) > 1)) return handOffCapture(request)
+    }
     if (!frame || front !== index || !frame.contentWindow) {
       if (!waiting.loading) {
         clearTimeout(waiting.timer)
@@ -484,24 +534,35 @@ export default function PreviewPane({
     if (!canCapture.current()) return failCapture(request, 'capture-failed')
     settleCapture(request)
     capturingScope.current = scope
+    const controller = new AbortController()
+    captureAbort.current = controller
     const askedAt = Date.now()
     let released = false
     const releaseCapture = () => {
       if (released) return
       released = true
+      if (captureAbort.current === controller) captureAbort.current = null
       if (capturingScope.current === scope) capturingScope.current = null
       resumeUpdates.current()
     }
-    void captureFrame(frame.contentWindow, request.cid, request.full)
+    let notified = false
+    const notifyDone = () => {
+      if (notified) return
+      notified = true
+      captureDone.current?.(request.cid, true)
+    }
+    void captureFrame(frame.contentWindow, request.cid, request.full, controller.signal)
       .then((reply) => {
-        // Bytes are fixed now; a slow upload must not hold later preview updates.
+        // Bytes are fixed now; a slow upload must not hold later preview updates or queued captures.
         releaseCapture()
+        if (controller.signal.aborted) return
+        notifyDone()
         if (currentScope.current !== scope) return reportCaptureFailure(request, 'capture-failed')
         return sendCapture(request, reply, { path: 'preview', askedAt })
       })
       .finally(() => {
         releaseCapture()
-        captureDone.current?.(request.cid, true)
+        if (!controller.signal.aborted) notifyDone()
       })
   }, [capture?.cid, current, slots, front, source.sessionId, source.revision, viewing, accessAllowed]) // eslint-disable-line react-hooks/exhaustive-deps
   const published = front != null

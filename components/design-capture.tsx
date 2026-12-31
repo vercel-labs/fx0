@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
+  CAPTURE_BAILOUT,
   CAPTURE_FAILURES,
   CAPTURE_PAINT_MS,
   CAPTURE_REPLY,
@@ -11,16 +12,19 @@ import {
   CAPTURE_VIEWPORT,
   MAX_CAPTURE_BYTES,
   MAX_CAPTURE_TILES,
+  isCaptureMimeType,
   type CaptureFailure,
   type CaptureReply,
   type FrameTiming,
 } from '../lib/capture-protocol'
+import { PREVIEW_PROTOCOL } from '../lib/preview-update'
+import { FAST_HTML_TO_IMAGE_VERSION } from '../lib/vendor/fast-html-to-image-version'
 import { fetchUi } from './auth-ui'
 
-// The app side of the screenshot protocol (lib/capture-protocol.ts). The tab acknowledges a
-// request as it receives it; the preview on screen answers when it shows the asked revision
-// (PreviewPane), otherwise DesignCapture loads a hidden copy and answers from it. Both send
-// what the frame returned with sendCapture: the photo, or the reason there is none.
+// The app side of the screenshot protocol (lib/capture-protocol.ts). The tab sends a
+// delayed ACK only when capture exceeds CAPTURE_ACK_DELAY_MS; the preview on screen
+// answers when it shows the asked revision (and width), otherwise DesignCapture loads
+// (or reuses) a hidden copy and answers from it.
 
 export interface CaptureRequest {
   cid: string
@@ -32,37 +36,81 @@ export interface CaptureRequest {
   revision: number
   // The whole page in viewport-high tiles instead of the visible viewport.
   full?: boolean
-  // The hidden copy's viewport width in CSS px, instead of CAPTURE_VIEWPORT's.
+  // The viewport width in CSS px; reused from the preview when it already matches.
   width?: number
   // The preview on screen could not answer, so the hidden copy does.
   offscreen?: boolean
+  // Short-lived HMAC capability token scoped to (sessionId, cid).
+  token?: string
+  // Fired once the tab begins uploading its photo or failure so any delayed ACK is cancelled.
+  onSettled?: () => void
 }
 
 const captureUrl = (request: CaptureRequest, params: Record<string, string>) =>
-  `/api/capture?${new URLSearchParams({ session: request.sessionId, cid: request.cid, ...params })}`
+  `/api/capture?${new URLSearchParams({ session: request.sessionId, cid: request.cid, ...(request.token ? { cap: request.token } : {}), ...params })}`
 
-/** Tells the waiting call this tab took the request; false when it is no longer open. */
-export async function acknowledgeCapture(request: CaptureRequest): Promise<boolean> {
-  return postCapture(captureUrl(request, { ack: '1' }), {})
+let runtimeSourcePromise: Promise<string | null> | null = null
+
+/** Fetches the immutable fast-html-to-image IIFE once per page on the first capture. */
+export function loadCaptureRuntime(): Promise<string | null> {
+  if (!runtimeSourcePromise) {
+    const pending = fetch(`/api/capture-runtime?v=${encodeURIComponent(FAST_HTML_TO_IMAGE_VERSION)}`, {
+      credentials: 'same-origin',
+    })
+      .then(async (response) => {
+        if (!response.ok) return null
+        const text = await response.text()
+        return text.length > 0 ? text : null
+      })
+      .catch(() => null)
+    runtimeSourcePromise = pending.then((source) => {
+      if (!source) runtimeSourcePromise = null
+      return source
+    })
+  }
+  return runtimeSourcePromise
 }
 
-/** Asks one preview wrapper for its design's photo; null if it sends no reply in time. */
-export function captureFrame(target: Window, cid: string, full = false): Promise<CaptureReply | null> {
+/** Tells the waiting call this tab took the request; false when it is no longer open. */
+export async function acknowledgeCapture(request: CaptureRequest, { keepalive = false } = {}): Promise<boolean> {
+  return postCapture(captureUrl(request, { ack: '1' }), keepalive ? { keepalive: true } : {})
+}
+
+/** Asks one preview wrapper for its design's photo; null if it sends no reply in time or is aborted. */
+export async function captureFrame(target: Window, cid: string, full = false, signal?: AbortSignal): Promise<CaptureReply | null> {
+  if (signal?.aborted) return null
+  const runtime = await loadCaptureRuntime()
+  if (signal?.aborted) return null
   return new Promise((resolve) => {
+    let settled = false
     const done = (reply: CaptureReply | null) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       window.removeEventListener('message', onMessage)
+      signal?.removeEventListener('abort', onAbort)
       resolve(reply)
     }
+    const onAbort = () => done(null)
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin || event.source !== target) return
       if (event.data?.type !== CAPTURE_REPLY || event.data.cid !== cid) return
       const blobs: unknown = event.data.blobs
-      if (Array.isArray(blobs) && blobs.every((blob) => blob instanceof Blob)) done(event.data as CaptureReply)
+      if (!Array.isArray(blobs) || !blobs.every((blob) => blob instanceof Blob)) return
+      if (blobs.some((blob) => !isCaptureMimeType(blob.type))) {
+        done({ type: CAPTURE_REPLY, cid, blobs: [], error: 'refused' })
+        return
+      }
+      done(event.data as CaptureReply)
     }
     const timer = setTimeout(() => done(null), CAPTURE_TAB_MS)
     window.addEventListener('message', onMessage)
-    target.postMessage({ type: CAPTURE_REQUEST, cid, full }, window.location.origin)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      target.postMessage({ type: CAPTURE_REQUEST, cid, full, ...(runtime ? { runtime } : {}) }, window.location.origin)
+    } catch {
+      done(null)
+    }
   })
 }
 
@@ -81,9 +129,43 @@ async function postCapture(url: string, init: RequestInit): Promise<boolean> {
   }
 }
 
+/** Uploads a speculative screenshot after paint so a subsequent screenshot_design hits cache. */
+export async function sendSpeculativeCapture(
+  sessionId: string,
+  revision: number,
+  token: string,
+  reply: CaptureReply | null,
+  full = false,
+): Promise<boolean> {
+  if (!reply || reply.error || !reply.blobs.length) return false
+  const bytes = reply.blobs.reduce((sum, blob) => sum + blob.size, 0)
+  if (reply.blobs.length > MAX_CAPTURE_TILES || bytes > MAX_CAPTURE_BYTES) return false
+  const form = new FormData()
+  for (const blob of reply.blobs) form.append('image', blob)
+  const size = (n: unknown) => (Number.isFinite(n) ? `${Math.round(n as number)}` : '')
+  const params = new URLSearchParams({
+    session: sessionId,
+    spec: '1',
+    rev: String(revision),
+    cap: token,
+    ...(full ? { full: '1' } : {}),
+    ...(size(reply.width) ? { w: size(reply.width) } : {}),
+    ...(size(reply.height) ? { h: size(reply.height) } : {}),
+    ...(reply.truncated ? { truncated: '1' } : {}),
+  })
+  return postCapture(`/api/capture?${params}`, { body: form })
+}
+
+/** Invalidates a previously uploaded speculative screenshot after user interaction. */
+export function invalidateSpeculativeCapture(sessionId: string, revision: number, token: string): void {
+  const params = new URLSearchParams({ session: sessionId, spec: '1', invalidate: '1', rev: String(revision), cap: token })
+  void postCapture(`/api/capture?${params}`, { keepalive: true })
+}
+
 /** Tells the waiting call this tab cannot send a photo, and why. */
-export async function reportCaptureFailure(request: CaptureRequest, reason: CaptureFailure) {
-  await postCapture(captureUrl(request, { failed: reason }), {})
+export async function reportCaptureFailure(request: CaptureRequest, reason: CaptureFailure, { keepalive = false } = {}) {
+  request.onSettled?.()
+  await postCapture(captureUrl(request, { failed: reason }), keepalive ? { keepalive: true } : {})
 }
 
 /**
@@ -98,13 +180,30 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
   }
   const bytes = reply.blobs.reduce((sum, blob) => sum + blob.size, 0)
   if (reply.blobs.length > MAX_CAPTURE_TILES || bytes > MAX_CAPTURE_BYTES) return reportCaptureFailure(request, 'too-large')
+  request.onSettled?.()
   const size = (n: unknown) => (Number.isFinite(n) ? `${Math.round(n as number)}` : '')
   const form = new FormData()
   for (const blob of reply.blobs) form.append('image', blob)
   const sentAt = Date.now()
   // The frame's timing comes from the design's own document: kept only as plain numbers.
-  const { fontsMs, libraryMs, encodeMs } = reply.timing ?? {}
-  const frame = [fontsMs, libraryMs, encodeMs].every(Number.isFinite) ? { fontsMs, libraryMs, encodeMs } as FrameTiming : null
+  const { fontsMs, libraryMs, encodeMs, phases: rawPhases, bailout: rawBailout } = reply.timing ?? {}
+  let phases: Record<string, number> | undefined
+  if (rawPhases && typeof rawPhases === 'object' && !Array.isArray(rawPhases)) {
+    const clean: Record<string, number> = {}
+    let count = 0
+    for (const [key, val] of Object.entries(rawPhases)) {
+      if (count >= 16) break
+      if (/^[a-zA-Z0-9_]{1,32}$/.test(key) && typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        clean[key] = val
+        count++
+      }
+    }
+    if (count > 0) phases = clean
+  }
+  const bailout = typeof rawBailout === 'string' && CAPTURE_BAILOUT.test(rawBailout) ? rawBailout : undefined
+  const frame = [fontsMs, libraryMs, encodeMs].every(Number.isFinite)
+    ? { fontsMs, libraryMs, encodeMs, ...(phases ? { phases } : {}), ...(bailout ? { bailout } : {}) } as FrameTiming
+    : null
   const timing = {
     path: source.path, receivedAt: request.receivedAt, sentAt,
     previewWaitMs: source.askedAt - request.receivedAt, roundTripMs: sentAt - source.askedAt, frame,
@@ -115,56 +214,255 @@ export async function sendCapture(request: CaptureRequest, reply: CaptureReply |
   if (accepted) request.onAccepted?.(reply.blobs)
 }
 
-// The hidden copy loads the preview's own URL, so a revision this tab already loaded comes
-// from the browser's cache. It stays inside the viewport, invisible: Chrome stops rendering
-// cross-origin frames outside it, and the design would never paint. A design that focuses
-// an element would take the keyboard from the composer, so focus goes back where it was.
-export default function DesignCapture({ request, onDone }: { request: CaptureRequest; onDone: (cid: string) => void }) {
-  const frame = useRef<HTMLIFrameElement>(null)
-  const latest = useRef({ request, onDone })
-  latest.current = { request, onDone }
-  const { cid, sessionId, revision } = request
+const artifactFrameUrl = (sessionId: string, revision: number) =>
+  `/api/artifact-frame?session=${encodeURIComponent(sessionId)}&v=${revision}`
 
-  useEffect(() => {
+let snapshotSeq = 0
+
+/** Requests the already-prepared HTML of `revision` from a same-origin preview wrapper. */
+export function requestPreviewSnapshot(
+  target: Window,
+  sessionId: string,
+  revision: number,
+  timeoutMs = 80,
+): Promise<{ sourceHtml: string; renderHtml: string } | null> {
+  return new Promise((resolve) => {
+    const requestId = `snap-${++snapshotSeq}-${Date.now()}`
+    let settled = false
+    const done = (result: { sourceHtml: string; renderHtml: string } | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      window.removeEventListener('message', onMessage)
+      resolve(result)
+    }
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin || event.source !== target) return
+      const data = event.data
+      if (
+        data?.type !== 'fx0-preview-snapshot-reply' ||
+        data.protocol !== PREVIEW_PROTOCOL ||
+        data.requestId !== requestId ||
+        data.sessionId !== sessionId ||
+        data.revision !== revision ||
+        typeof data.sourceHtml !== 'string' ||
+        typeof data.renderHtml !== 'string'
+      ) return
+      done({ sourceHtml: data.sourceHtml, renderHtml: data.renderHtml })
+    }
+    const timer = setTimeout(() => done(null), timeoutMs)
+    window.addEventListener('message', onMessage)
+    try {
+      target.postMessage({ type: 'fx0-preview-snapshot', protocol: PREVIEW_PROTOCOL, requestId, revision }, window.location.origin)
+    } catch {
+      done(null)
+    }
+  })
+}
+
+// Persistent warm hidden iframe: stays mounted across consecutive requests (including
+// brief null gaps between queued widths like 1440 -> 390) and across revisions of the
+// same session. When PreviewPane already painted the asked revision, its prepared HTML is
+// pushed into the warm wrapper via fx0-preview-replace so DesignCapture skips a duplicate
+// /api/artifact-frame round trip. Kept inside the viewport (opacity 0, -z-10) because
+// Chrome stops rendering off-viewport cross-origin frames.
+export default function DesignCapture({
+  request,
+  warmTarget,
+  getPreviewFrame,
+  accessAllowed = true,
+  onDone,
+}: {
+  request: CaptureRequest | null
+  warmTarget?: { sessionId: string; revision: number } | null
+  getPreviewFrame?: (sessionId: string, revision: number) => Window | null
+  accessAllowed?: boolean
+  onDone: (cid: string) => void
+}) {
+  const frame = useRef<HTMLIFrameElement>(null)
+  const latest = useRef({ request, onDone, getPreviewFrame })
+  latest.current = { request, onDone, getPreviewFrame }
+  const cid = request?.cid ?? null
+  const sessionId = request?.sessionId ?? null
+  const revision = request?.revision ?? null
+  const lastWidthRef = useRef<number | undefined>(request?.width)
+  if (request) lastWidthRef.current = request.width
+  const initialSrc = sessionId && revision != null
+    ? artifactFrameUrl(sessionId, revision)
+    : warmTarget
+      ? artifactFrameUrl(warmTarget.sessionId, warmTarget.revision)
+      : ''
+  const [iframeSrc, setIframeSrc] = useState(initialSrc)
+  const iframeSrcRef = useRef(iframeSrc)
+  iframeSrcRef.current = iframeSrc
+  const wrapperSessionRef = useRef<string | null>(null)
+  const paintedRef = useRef<{ sessionId: string; revision: number } | null>(null)
+
+  useLayoutEffect(() => {
+    if (!cid || !sessionId || revision == null) return
+    const activeRequest = latest.current.request
+    if (!activeRequest || activeRequest.cid !== cid) return
+    // Ensure the capture runtime is already downloading while the frame paints.
+    void loadCaptureRuntime()
+    if (!accessAllowed) {
+      latest.current.onDone(cid)
+      void reportCaptureFailure(activeRequest, 'not-painted')
+      return
+    }
     let started = false
-    const onPainted = (event: MessageEvent) => {
+    let disposed = false
+    let blurTimer: ReturnType<typeof setTimeout> | null = null
+    let replaceTimer: ReturnType<typeof setTimeout> | null = null
+    let raf1 = 0
+    let raf2 = 0
+    const clearReplaceTimer = () => {
+      if (replaceTimer) {
+        clearTimeout(replaceTimer)
+        replaceTimer = null
+      }
+    }
+    const controller = new AbortController()
+    const runCapture = (target: Window) => {
+      if (started || disposed) return
+      started = true
+      clearTimeout(timer)
+      clearReplaceTimer()
+      const askedAt = Date.now()
+      void captureFrame(target, cid, activeRequest.full, controller.signal)
+        .then((reply) => {
+          if (disposed) return
+          // Release the queue immediately once pixels are captured so consecutive widths
+          // (e.g. 1440 -> 390) resize and capture in parallel with the HTTP upload.
+          latest.current.onDone(cid)
+          void sendCapture(activeRequest, reply, { path: 'hidden', askedAt })
+        })
+        .catch(() => {
+          if (disposed) return
+          latest.current.onDone(cid)
+          void reportCaptureFailure(activeRequest, 'capture-failed')
+        })
+    }
+    const fail = (reason: CaptureFailure) => {
+      if (started || disposed) return
+      started = true
+      clearTimeout(timer)
+      clearReplaceTimer()
+      latest.current.onDone(cid)
+      void reportCaptureFailure(activeRequest, reason)
+    }
+    const onMessage = (event: MessageEvent) => {
       const target = frame.current?.contentWindow
       if (started || !target || event.source !== target || event.origin !== window.location.origin) return
-      if (event.data?.type !== 'fx0-artifact-painted') return
-      started = true
-      const askedAt = Date.now()
-      void captureFrame(target, cid, latest.current.request.full)
-        .then((reply) => sendCapture(latest.current.request, reply, { path: 'hidden', askedAt }))
-        .finally(() => latest.current.onDone(cid))
+      if (event.data?.type === 'fx0-artifact-painted') {
+        const paintedRev = typeof event.data.revision === 'number' ? event.data.revision : revision
+        if (event.data.sessionId && event.data.sessionId !== sessionId) return
+        wrapperSessionRef.current = sessionId
+        paintedRef.current = { sessionId, revision: paintedRev }
+        if (paintedRev === revision) runCapture(target)
+      } else if (event.data?.type === 'fx0-preview-error' && event.data?.protocol === PREVIEW_PROTOCOL) {
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        fail('not-painted')
+      }
     }
-    const timer = setTimeout(() => {
-      if (started) return
-      void reportCaptureFailure(latest.current.request, 'not-painted').finally(() => latest.current.onDone(cid))
-    }, CAPTURE_PAINT_MS)
+    const timer = setTimeout(() => fail('not-painted'), CAPTURE_PAINT_MS)
     const focused = document.activeElement
-    const onBlur = () => setTimeout(() => {
-      if (document.activeElement !== frame.current) return
-      if (focused instanceof HTMLElement && focused !== document.body && focused.isConnected) focused.focus()
-      else frame.current?.blur()
-    })
-    window.addEventListener('message', onPainted)
+    const onBlur = () => {
+      if (blurTimer) clearTimeout(blurTimer)
+      blurTimer = setTimeout(() => {
+        blurTimer = null
+        if (document.activeElement !== frame.current) return
+        if (focused instanceof HTMLElement && focused !== document.body && focused.isConnected) focused.focus()
+        else frame.current?.blur()
+      })
+    }
+    window.addEventListener('message', onMessage)
     window.addEventListener('blur', onBlur)
+    const targetUrl = artifactFrameUrl(sessionId, revision)
+    const navigateToTarget = (forceReload = false) => {
+      if (disposed || started) return
+      clearReplaceTimer()
+      if (iframeSrcRef.current !== targetUrl) {
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        iframeSrcRef.current = targetUrl
+        setIframeSrc(targetUrl)
+      } else if (forceReload || (paintedRef.current && paintedRef.current.revision !== revision)) {
+        paintedRef.current = null
+        wrapperSessionRef.current = null
+        try { frame.current?.contentWindow?.location.reload() } catch { /* ignore */ }
+      }
+    }
+    const target = frame.current?.contentWindow
+    if (target && paintedRef.current?.sessionId === sessionId && paintedRef.current.revision === revision) {
+      // Reuse the already-painted iframe after waiting two frames for any width resize.
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          const currentTarget = frame.current?.contentWindow
+          if (currentTarget) runCapture(currentTarget)
+        })
+      })
+    } else if (target && wrapperSessionRef.current === sessionId) {
+      // Warm wrapper is loaded for this session on an earlier revision: try cloning the
+      // prepared HTML straight from PreviewPane to avoid a duplicate /api/artifact-frame fetch.
+      const previewWin = latest.current.getPreviewFrame?.(sessionId, revision) ?? null
+      if (previewWin && previewWin !== target) {
+        void requestPreviewSnapshot(previewWin, sessionId, revision).then((snapshot) => {
+          if (disposed || started) return
+          const currentTarget = frame.current?.contentWindow
+          if (snapshot && currentTarget) {
+            paintedRef.current = null
+            try {
+              currentTarget.postMessage({
+                type: 'fx0-preview-replace',
+                protocol: PREVIEW_PROTOCOL,
+                sessionId,
+                revision,
+                sourceHtml: snapshot.sourceHtml,
+                renderHtml: snapshot.renderHtml,
+              }, window.location.origin)
+              // If a cached wrapper from before this deploy ignores fx0-preview-replace,
+              // fall back to navigation quickly instead of waiting the full CAPTURE_PAINT_MS.
+              replaceTimer = setTimeout(() => {
+                replaceTimer = null
+                navigateToTarget(true)
+              }, 500)
+              return
+            } catch { /* fall through to navigate */ }
+          }
+          navigateToTarget()
+        })
+      } else {
+        navigateToTarget()
+      }
+    } else if (iframeSrcRef.current !== targetUrl) {
+      navigateToTarget()
+    } else if (target) {
+      try { target.postMessage({ type: 'fx0-preview-status', protocol: PREVIEW_PROTOCOL }, window.location.origin) } catch { /* ignore */ }
+    }
     return () => {
+      disposed = true
+      controller.abort()
       clearTimeout(timer)
-      window.removeEventListener('message', onPainted)
+      clearReplaceTimer()
+      if (blurTimer) clearTimeout(blurTimer)
+      if (raf1) cancelAnimationFrame(raf1)
+      if (raf2) cancelAnimationFrame(raf2)
+      window.removeEventListener('message', onMessage)
       window.removeEventListener('blur', onBlur)
     }
-  }, [cid])
+  }, [cid, sessionId, revision, accessAllowed])
 
+  if (!iframeSrc) return null
   return (
     <div aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden opacity-0">
       <iframe
         ref={frame}
-        src={`/api/artifact-frame?session=${encodeURIComponent(sessionId)}&v=${revision}`}
+        src={iframeSrc}
         referrerPolicy="no-referrer"
         tabIndex={-1}
         title="Design screenshot"
-        style={{ ...CAPTURE_VIEWPORT, ...(request.width ? { width: request.width } : {}), border: 0 }}
+        style={{ ...CAPTURE_VIEWPORT, ...(lastWidthRef.current ? { width: lastWidthRef.current } : {}), border: 0 }}
       />
     </div>
   )

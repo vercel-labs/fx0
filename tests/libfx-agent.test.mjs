@@ -60,10 +60,10 @@ globalThis.__fx0Agent = {
 durableAgent({ toolHost: async () => { throw new Error('no tools here') } }, 'instructions')
 const agentFetch = agentOptions.fetch
 
-test('screenshots in one response take turns: a chat has one capture open at a time', () => {
+test('screenshots use per-cid keys so they can run beside read tools without write serialization', () => {
   const screenshot = agentOptions.tools.find((tool) => tool.name === 'screenshot_design')
   assert.equal(screenshot.idempotent, true)
-  assert.equal(screenshot.writes, true, 'a tool that writes never runs beside another call')
+  assert.equal(screenshot.writes, false)
   assert.equal(agentOptions.backend, 'native')
 })
 
@@ -85,7 +85,8 @@ test('subagents require the native backend and inherit the parent tool idempoten
   delete parent.subagent
   assert.deepEqual(flags(subagentOptions.tools), parent)
   assert.deepEqual(flags(subagentOptions.tools).read_design, { idempotent: true, writes: false })
-  assert.deepEqual(flags(subagentOptions.tools).screenshot_design, { idempotent: true, writes: true })
+  assert.deepEqual(flags(subagentOptions.tools).screenshot_design, { idempotent: true, writes: false })
+  assert.deepEqual(flags(subagentOptions.tools).edit_design, { idempotent: false, writes: true })
 })
 
 test('a recovered sponsored chat uses its recorded trial funding instead of requiring a customer card', async (t) => {
