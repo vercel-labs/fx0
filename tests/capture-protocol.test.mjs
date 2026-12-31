@@ -71,6 +71,7 @@ test('designCaptureStub omits the ~95 KB capture library bundled into designCapt
   const full = designCaptureScript('tok')
   assert.ok(stub.length < 10_000, `stub was ${stub.length} bytes`)
   assert.ok(full.length - stub.length > 80_000, `expected >80 KB saved, got ${full.length - stub.length}`)
+  assert.ok(!stub.includes('preserveStylesheets'), 'stub uses the standard pipeline so <canvas> tag selectors stay intact')
 })
 
 test('speculative capture LRU matches exact/±1px/auto widths, expires stale shots, and invalidates by revision', (t) => {

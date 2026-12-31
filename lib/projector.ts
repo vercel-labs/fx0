@@ -77,7 +77,7 @@ export function itemsOf(line: FxStreamLine, at: number): Entry[] {
     case 'reasoning_delta':
       return line.delta ? [{ type: 'reasoning', delta: line.delta, turnId: id, at }] : []
     case 'tool_start':
-      return [{ type: 'tool_start', name: line.name || 'tool', command: toolLabel(line as Record<string, unknown>), turnId: id, at }]
+      return [{ type: 'tool_start', name: line.name || 'tool', command: toolLabel(line as Record<string, unknown>), ...(line.id ? { toolCallId: line.id } : {}), turnId: id, at }]
     case 'tool_end':
       return [{ type: 'tool_end', name: line.name || 'tool', isError: line.isError === true, content: typeof line.content === 'string' ? tail(line.content) : undefined, toolCallId: line.id, turnId: id, at }]
     case 'turn_end': {

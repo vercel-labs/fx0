@@ -258,7 +258,7 @@ export function ActivityGroup({
                 durationMs={entry.durationMs}
                 previewWaitMs={entry.previewWaitMs}
                 callId={entry.callId}
-                screenshot={entry.toolCallId && <ScreenshotPreview turnId={entry.turnId} toolCallId={entry.toolCallId} />}
+                screenshot={entry.name === 'screenshot_design' && entry.toolStatus === 'done' && entry.toolCallId && <ScreenshotPreview turnId={entry.turnId} toolCallId={entry.toolCallId} />}
               />
             )
           }

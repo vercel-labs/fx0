@@ -64,7 +64,7 @@ export interface StreamItem {
   captureWidth?: number
   /** Short-lived HMAC capability token scoped to (sessionId, cid) for /api/capture. */
   captureToken?: string
-  /** The model's id for a tool call, on its tool_end. */
+  /** The model's id for a tool call, on its tool_start and tool_end. */
   toolCallId?: string
   /** On a screenshot call's tool_end: time it spent waiting for the preview, not its own work. */
   previewWaitMs?: number
