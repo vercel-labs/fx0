@@ -13,6 +13,7 @@ import { bindLibfxSession, chatOfLibfxSession, getActiveTurn } from './journal'
 import { createDraftContext } from './draft-context'
 import { closeDraftCall, storedDraftObserver } from './draft-store'
 import { turnBudget } from './turn-budget'
+import { streamsDesignAsText, textDesignFetch } from './text-design'
 import {
   DEFAULT_MODEL,
   MAX_TURN_MODEL_STEPS,
@@ -427,7 +428,9 @@ function chatFetch(
       observer = modelRequest && watchDraft ? watchDraft(draft) : draft
     }
     try {
-      return await gatewayFetch(gateway, fetch, observer)(input, init)
+      const asText = modelRequest && !!gateway.gatewaySession && !('kind' in gateway.gatewaySession) &&
+        streamsDesignAsText(requestHeader(input, init, 'ai-language-model-id'))
+      return await gatewayFetch(gateway, asText ? textDesignFetch(fetch) : fetch, observer)(input, init)
     } catch (error) {
       // No stored credential, or one too close to expiry to start a request.
       if (error instanceof AuthError) return gateway.gatewaySession && 'kind' in gateway.gatewaySession
