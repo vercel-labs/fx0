@@ -166,6 +166,29 @@ export async function resolveTeamSettings(
   }
 }
 
+type Settings = { model: string; effort: string; fast: boolean }
+const PIN_SECONDS = 24 * 60 * 60
+const pinKey = (chatId: string, turnId: number) => `turn:${chatId}:${turnId}`
+
+/**
+ * Resolves a turn's settings at admission and pins them to the turn, so whoever
+ * records it later never reaches a different answer from a newer lookup.
+ */
+export async function admitTeamSettings(chatId: string, turnId: number, chosen: string | null, settings: Settings, credential: TeamCredential | null | undefined): Promise<Settings> {
+  if (!dependsOnTeam(chosen)) return settings
+  const resolved = await resolveTeamSettings(chosen, settings, credential)
+  await writeTeamModelCache(pinKey(chatId, turnId), resolved, PIN_SECONDS)
+  return resolved
+}
+
+/** The settings admission pinned for this turn, or null when it pinned none. */
+export async function admittedTeamSettings(chatId: string, turnId: number): Promise<Settings | null> {
+  if (!teamDefaultModel()) return null
+  const pinned = await readTeamModelCache(pinKey(chatId, turnId)) as Partial<Settings> | null
+  return pinned && typeof pinned.model === 'string' && typeof pinned.effort === 'string' && typeof pinned.fast === 'boolean'
+    ? { model: pinned.model, effort: pinned.effort, fast: pinned.fast } : null
+}
+
 async function knownEntry(id: string): Promise<CatalogEntry | null> {
   const local = entryFor(state().entry, id)
   if (local) return local

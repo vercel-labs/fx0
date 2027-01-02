@@ -10,7 +10,7 @@ import { signCaptureToken } from './capture-token'
 import { getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture } from './speculative-capture'
 import { chatSession, durableAgent, prewarmNativeBackend, runSubagent, type ChatRuntime } from './libfx-agent'
 import { project } from './projector'
-import { dependsOnTeam, resolveTeamSettings, teamModelEntry } from './team-model'
+import { admitTeamSettings, dependsOnTeam, teamModelEntry } from './team-model'
 import {
   dropChatCredential,
   dropLoginCredentials,
@@ -302,7 +302,7 @@ export async function submitPrompt(
     ])
     stages.mark('credential')
     const customInstructions = host.designMd?.text ? agentInstructions(host) : undefined
-    const settings = funding ? undefined : await resolveTeamSettings(host.preferredModel, storedSettings(host), sender)
+    const settings = funding ? undefined : await admitTeamSettings(host.id, id, host.preferredModel, storedSettings(host), sender)
     const { session, libfxSessionId } = await chatSession(agent(), host, stored?.libfxSessionId ?? null, customInstructions, id, !!funding, settings)
     resolvedLibfxSessionId = libfxSessionId
     stages.mark('bind')

@@ -16,7 +16,7 @@ import {
 import { recordGeneration, recordTurn, type TurnRecord } from './history'
 import { readExecutionFunding } from './turn-credential'
 import { INSTANCE, log, storedSettings, type SessionState } from './session'
-import { resolveTeamSettings } from './team-model'
+import { admittedTeamSettings, resolveTeamSettings } from './team-model'
 import type { StreamItem } from './events'
 import { TRIAL_MODEL } from './trial-policy'
 
@@ -139,11 +139,11 @@ function turnSettings(host: SessionState, sponsored: boolean): TurnSettings {
 // can mark it running in the same script (see projectEvents). If these reads
 // fail, nothing commits and the next follower projects the lines again.
 async function readTurnStart(host: SessionState, id: number, input: string | undefined): Promise<TurnStart> {
-  const [funding] = await Promise.all([readExecutionFunding(host.id, id), readSettings(host)])
+  const [funding, , admitted] = await Promise.all([readExecutionFunding(host.id, id), readSettings(host), admittedTeamSettings(host.id, id)])
   const credential = funding.ok ? funding.credential : null
   const sponsored = !!credential && 'kind' in credential
   const settings = credential && !('kind' in credential)
-    ? await resolveTeamSettings(host.preferredModel, turnSettings(host, false), credential)
+    ? admitted ?? await resolveTeamSettings(host.preferredModel, turnSettings(host, false), credential)
     : turnSettings(host, sponsored)
   return {
     id,

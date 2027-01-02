@@ -8,7 +8,7 @@ import { AuthError } from './accounts.ts'
 import type { SessionData } from './secure-session'
 import type { TrialCredential } from './trial'
 import { TRIAL_MODEL } from './trial-policy'
-import { resolveTeamSettings, teamCatalog } from './team-model'
+import { admittedTeamSettings, resolveTeamSettings, teamCatalog } from './team-model'
 import { bindLibfxSession, chatOfLibfxSession, getActiveTurn } from './journal'
 import { createDraftContext } from './draft-context'
 import { closeDraftCall, storedDraftObserver } from './draft-store'
@@ -595,7 +595,7 @@ export async function runSubagent(
     ? chatModel(host, false, pinned)
     : credential && 'kind' in credential
       ? chatModel(host, true)
-      : chatModel(host, false, await resolveTeamSettings(host.preferredModel, storedSettings(host), credential))
+      : chatModel(host, false, await admittedTeamSettings(chatId, turnId) ?? await resolveTeamSettings(host.preferredModel, storedSettings(host), credential))
   const engine = await createFxEngine({
     backend: 'native',
     apiKey: 'session-authenticated',

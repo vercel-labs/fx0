@@ -912,3 +912,27 @@ test('a team with the preferred model starts on it; other teams and explicit pic
   assert.equal((await next({}, { ...credential(), teamId: 'team_c' })).id, opus, 'a failed lookup falls back')
   assert.equal([...globalThis.__teamModelStore.keys()].some((key) => key.includes('team_c')), false, 'failures are not shared')
 })
+
+test('a turn is recorded with the model it was admitted on, even if the lookup answers differently later', async (t) => {
+  const { enableTeamModel, TEAM_MODEL } = await import('./helpers/team-model.mjs')
+  const gateway = await enableTeamModel(t)
+  t.mock.method(globalThis, 'fetch', async (input, init) => gateway.catalog(input, init))
+  t.mock.method(console, 'error', () => {})
+  const f = fixture(t, { libfxSessionId: 'wrun_pin', preferredModel: null, preferredEffort: null, preferredFast: false })
+  const host = boundHost('pinned-chat')
+  gateway.fail = true
+  await runtime.submitPrompt(host, 'Ada', 'Go')
+  assert.equal(f.sent[0].sessionOptions.model.id, 'anthropic/claude-opus-5.5-fast')
+  gateway.fail = false
+  gateway.clear()
+  const subagent = f.agentOptions.tools.find((tool) => tool.name === 'subagent')
+  await subagent.execute({ task: 'make a button' }, { signal: new AbortController().signal, executionId: 'call-1', sessionId: 'wrun_pin', context: { chatId: 'pinned-chat', turnId: 1 } })
+  assert.notEqual(f.engineOptions[0].model.id, TEAM_MODEL)
+  const log = f.logOf('wrun_pin')
+  const following = projector.project(runtime.agent(), host, 'wrun_pin', { idleMs: 60 })
+  log.push({ type: 'turn_start', messageId: 'm1', sessionId: 'wrun_pin', input: '[Ada] Go' })
+  await until(() => f.events.some((item) => item.type === 'turn_start'), 'turn start')
+  assert.equal((await f.journal.getActiveTurn('pinned-chat')).settings.model, 'anthropic/claude-opus-5.5-fast')
+  log.push({ type: 'turn_end', messageId: 'm1', stopReason: 'end_turn' })
+  await following
+})
