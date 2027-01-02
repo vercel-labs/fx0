@@ -10,6 +10,7 @@ import { signCaptureToken } from './capture-token'
 import { getLocalSpeculativeCapture, invalidateLocalSpeculativeCapture } from './speculative-capture'
 import { chatSession, durableAgent, prewarmNativeBackend, runSubagent, type ChatRuntime } from './libfx-agent'
 import { project } from './projector'
+import { dependsOnTeam, resolveTeamSettings, teamModelEntry } from './team-model'
 import {
   dropChatCredential,
   dropLoginCredentials,
@@ -63,6 +64,7 @@ import {
   INSTANCE,
   log,
   registry,
+  storedSettings,
   type PromptImage,
   type SessionState,
 } from './session'
@@ -233,6 +235,7 @@ export async function warmChat(host: SessionState): Promise<void> {
     // new instance) and returns an id without writing anything; the id is discarded.
     agent().newSessionId(),
     prewarmNativeBackend(),
+    teamModelEntry(host.gatewaySession),
   ])
 }
 
@@ -280,6 +283,8 @@ export async function submitPrompt(
   const sender = credential && { ...credential }
   assertPromptFunding(host, funding, submitter)
   const stages = promptStages()
+  // Starts the team lookup, when one may be needed, alongside the journal writes.
+  if (!funding && dependsOnTeam(initial?.preferredModel ?? host.preferredModel)) void teamModelEntry(sender)
   const submitted = await journalPrompt(host.id, { author, text, clientId, images, previews }, initial, !!funding)
   stages.mark('journal')
   log(host.id, 'prompt:submitted', { id: submitted.id, clientId, imageCount: images?.length ?? 0, idle: submitted.idle })
@@ -297,7 +302,8 @@ export async function submitPrompt(
     ])
     stages.mark('credential')
     const customInstructions = host.designMd?.text ? agentInstructions(host) : undefined
-    const { session, libfxSessionId } = await chatSession(agent(), host, stored?.libfxSessionId ?? null, customInstructions, id, !!funding)
+    const settings = funding ? undefined : await resolveTeamSettings(host.preferredModel, storedSettings(host), sender)
+    const { session, libfxSessionId } = await chatSession(agent(), host, stored?.libfxSessionId ?? null, customInstructions, id, !!funding, settings)
     resolvedLibfxSessionId = libfxSessionId
     stages.mark('bind')
     // Each attached image, in order, as the design can name it.
@@ -552,7 +558,7 @@ async function setGenerationOptions(
 }
 
 // Changing the model resets fast mode unless the same change sets fast explicitly.
-export function setSessionGeneration(
+export async function setSessionGeneration(
   host: SessionState,
   change: { model?: string | null; effort?: string | null; fast?: boolean },
 ) {
@@ -561,7 +567,8 @@ export function setSessionGeneration(
   if (change.model !== undefined) {
     fields.preferredModel = change.model
     fields.preferredFast = false
-    messages.push(`model set to ${change.model ?? DEFAULT_MODEL}`)
+    const shown = change.model ?? (await teamModelEntry(host.gatewaySession))?.id ?? DEFAULT_MODEL
+    messages.push(`model set to ${shown}`)
   }
   if (change.effort !== undefined) {
     fields.preferredEffort = change.effort

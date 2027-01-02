@@ -31,9 +31,13 @@ export const assertGenerationCredential = (host) => {
   if (globalThis.__fx0Runtime.needsRenewal) throw new AuthError(503, 'Authentication needs renewal; retry shortly')
 }
 export const gatewayFetch = () => async () => Response.json({})`)
+const teamModelStore = `export const readTeamModelCache = async (key) => globalThis.__teamModelStore?.get(key) ?? null
+export const writeTeamModelCache = async (key, value) => { globalThis.__teamModelStore?.set(key, value) }`
+// Off unless a test turns it on, so no other test asks Gateway for a team catalog.
+process.env.FX0_TEAM_MODEL = ''
 registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.includes('/lib/') && !context.parentURL.includes('/node_modules/')) {
-    const fake = { 'libfx/node': libfxUrl, './journal': journalUrl, './turn-credential': credentialUrl, './history': historyUrl, './gateway-session': gatewayUrl }[specifier]
+    const fake = { 'libfx/node': libfxUrl, './journal': journalUrl, './turn-credential': credentialUrl, './history': historyUrl, './gateway-session': gatewayUrl, './team-model-store.ts': dataUrl(teamModelStore) }[specifier]
     if (fake) return { url: fake, shortCircuit: true }
     if (specifier.startsWith('./') && !/\.[cm]?[jt]s$/.test(specifier)) return next(`${specifier}.ts`, context)
   }
@@ -868,4 +872,43 @@ test('warmChat runs hydrateSession and agent().newSessionId() in parallel', asyn
   releaseRead()
   await warming
   assert.equal(host.preferredModel, 'test/warm')
+})
+
+test('a team with the preferred model starts on it; other teams and explicit picks keep theirs', async (t) => {
+  const { enableTeamModel, TEAM_MODEL } = await import('./helpers/team-model.mjs')
+  const gateway = await enableTeamModel(t)
+  t.mock.method(globalThis, 'fetch', async (input, init) => gateway.catalog(input, init))
+  const opus = 'anthropic/claude-opus-5.5-fast'
+  const f = fixture(t, { libfxSessionId: 'wrun_team', preferredModel: null, preferredEffort: null, preferredFast: false })
+  const host = boundHost('team-chat')
+  await runtime.submitPrompt(host, 'Ada', 'Go')
+  assert.deepEqual(f.sent[0].sessionOptions.model, { id: TEAM_MODEL, effort: 'low', fast: false })
+  assert.deepEqual(gateway.lookups, [{ team: 'team_a', authorization: 'Bearer first-token' }])
+
+  // Another instance records the same model for the turn.
+  gateway.clear()
+  const log = f.logOf('wrun_team')
+  const following = projector.project(runtime.agent(), host, 'wrun_team', { idleMs: 60 })
+  log.push({ type: 'turn_start', messageId: 'm1', sessionId: 'wrun_team', input: '[Ada] Go' })
+  await until(() => f.events.some((item) => item.type === 'turn_start'), 'turn start')
+  assert.equal((await f.journal.getActiveTurn('team-chat')).settings.model, TEAM_MODEL)
+  assert.equal(gateway.lookups.length, 1, 'the shared cache answers')
+  log.push({ type: 'turn_end', messageId: 'm1', stopReason: 'end_turn' })
+  await following
+
+  const other = { ...credential(), teamId: 'team_b' }
+  const next = async (stored, sender) => {
+    f.stored = { ...f.stored, preferredModel: null, preferredEffort: null, preferredFast: false, ...stored }
+    await runtime.submitPrompt(host, 'Ada', 'Again', undefined, undefined, undefined, undefined, undefined, sender)
+    return f.sent.at(-1).sessionOptions.model
+  }
+  assert.deepEqual(await next({}, other), { id: opus, effort: 'low', fast: false })
+  assert.deepEqual(await next({ preferredModel: TEAM_MODEL, preferredEffort: 'max' }, other), { id: opus, effort: 'low', fast: false })
+  assert.deepEqual(await next({ preferredModel: 'test/picked', preferredEffort: 'high' }, credential()), { id: 'test/picked', effort: 'high', fast: false })
+  assert.deepEqual(await next({ preferredEffort: 'minimal', preferredFast: true }, credential()), { id: TEAM_MODEL, effort: 'default', fast: false })
+
+  t.mock.method(console, 'error', () => {})
+  gateway.fail = true
+  assert.equal((await next({}, { ...credential(), teamId: 'team_c' })).id, opus, 'a failed lookup falls back')
+  assert.equal([...globalThis.__teamModelStore.keys()].some((key) => key.includes('team_c')), false, 'failures are not shared')
 })
