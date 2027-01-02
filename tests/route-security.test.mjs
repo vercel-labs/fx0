@@ -13,7 +13,12 @@ import { clearLocalSpeculativeCaptures, getLocalSpeculativeCapture } from '../li
 // External boundaries only: production wrappers, accounts SQL, CSRF policy,
 // route handlers, page and metadata all run unchanged. No network or libfx.
 const root = new URL('../', import.meta.url)
+const teamModelStore = `export const readTeamModelCache = async (key) => globalThis.__teamModelStore?.get(key) ?? null
+export const writeTeamModelCache = async (key, value) => { globalThis.__teamModelStore?.set(key, value) }`
+// Off unless a test turns it on, so no other test asks Gateway for a team catalog.
+process.env.FX0_TEAM_MODEL = ''
 const mocks = {
+  'lib/team-model-store.ts': teamModelStore,
   'lib/trial.ts': `
     export const trialEnabled = () => !!globalThis.securityTest.trialEnabled;
     export const getGuestSession = async () => globalThis.securityTest.guest ?? null;
@@ -1505,4 +1510,22 @@ test('POST prompt defers trialStore().commit outside the acknowledgement path', 
   assert.ok(s.afterTasks.length >= 2)
   release()
   await Promise.all(s.afterTasks.map((task) => task()))
+})
+
+test('the page streams the team model only for the signed-in team, and /api/models stays public', async (t) => {
+  const { enableTeamModel, TEAM_MODEL } = await import('./helpers/team-model.mjs')
+  const gateway = await enableTeamModel(t)
+  t.mock.method(globalThis, 'fetch', async (input, init) => gateway.catalog(input, init))
+  const boot = () => page.default({ searchParams: Promise.resolve({}) }).props
+  reset()
+  const props = boot()
+  assert.equal(props.defaultModel, 'test/default')
+  assert.deepEqual(await props.teamModelBoot.resolved, { id: TEAM_MODEL, available: true, efforts: ['low', 'medium', 'high', 'max'], fast: false })
+  assert.deepEqual(gateway.lookups, [{ team: 'team_a', authorization: 'Bearer user-token' }])
+  reset({ session: session({ teamId: 'team_b' }) })
+  assert.deepEqual(await boot().teamModelBoot.resolved, { id: TEAM_MODEL, available: false, efforts: [], fast: false })
+  reset({ session: null })
+  assert.equal(await boot().teamModelBoot.resolved, null)
+  assert.equal(gateway.lookups.length, 2)
+  assert.equal((await (await modelsRoute.GET()).json()).models.includes(TEAM_MODEL), false)
 })

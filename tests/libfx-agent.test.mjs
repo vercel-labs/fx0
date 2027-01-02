@@ -7,7 +7,12 @@ import test from 'node:test'
 const dataUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`
 const forward = (root, names) => names.map((name) =>
   `export const ${name} = (...args) => globalThis.__fx0Agent.${root}.${name}(...args)`).join('\n')
+const teamModelStore = `export const readTeamModelCache = async (key) => globalThis.__teamModelStore?.get(key) ?? null
+export const writeTeamModelCache = async (key, value) => { globalThis.__teamModelStore?.set(key, value) }`
+// Off unless a test turns it on, so no other test asks Gateway for a team catalog.
+process.env.FX0_TEAM_MODEL = ''
 const fakes = {
+  './team-model-store.ts': dataUrl(teamModelStore),
   'libfx/node': dataUrl(forward('libfx', ['createFxAgent', 'createFxEngine'])),
   './journal': dataUrl(forward('journal', ['appendEvent', 'bindLibfxSession', 'chatOfLibfxSession', 'getActiveTurn'])),
   './draft-store': dataUrl(forward('drafts', ['storedDraftObserver','closeDraftCall'])),
@@ -419,4 +424,29 @@ test('chatFetch falls back to unread step names on raw control bytes, invalid es
   const recorded = [...turnSteps.get('chat-a:902')]
   assert.equal(recorded.length, 3)
   assert.ok(recorded.every((name) => name.startsWith('parent:unread:')))
+})
+
+test('only engines for the team model get its entry added to the public catalog', async (t) => {
+  const { enableTeamModel, TEAM_MODEL, teamEntry } = await import('./helpers/team-model.mjs')
+  const gateway = await enableTeamModel(t)
+  globalThis.__teamModelStore.set(`entry:${TEAM_MODEL}`, teamEntry)
+  t.mock.method(globalThis, 'fetch', async (input, init) => gateway.catalog(input, init))
+  const endpoint = 'https://ai-gateway.vercel.sh/coding-agent/v1/models'
+  const ids = async (model) => {
+    agentOptions.onEvent({ type: 'transport.start', method: 'GET', endpoint, model })
+    return (await (await agentFetch(endpoint, { method: 'GET' })).json()).data.map((row) => row.id)
+  }
+  assert.deepEqual(await ids(TEAM_MODEL), ['anthropic/claude-opus-5.5-fast', TEAM_MODEL])
+  assert.deepEqual(await ids('anthropic/claude-opus-5.5-fast'), ['anthropic/claude-opus-5.5-fast'])
+
+  stored.set('child-team', credential('team-token'))
+  t.after(() => stored.delete('child-team'))
+  let options
+  t.mock.method(globalThis.__fx0Agent.libfx, 'createFxEngine', async (given) => {
+    options = given
+    return { prompt: () => ({ result: Promise.resolve({ stopReason: 'end_turn' }), async *[Symbol.asyncIterator]() {} }), close: async () => {} }
+  })
+  await runSubagent({ toolHost: async () => ({}) }, { id: 'child-team' }, 1, 'instructions', 'task', new AbortController().signal)
+  assert.equal(options.model.id, TEAM_MODEL)
+  assert.ok((await (await options.fetch(endpoint, { method: 'GET' })).json()).data.some((row) => row.id === TEAM_MODEL))
 })

@@ -91,6 +91,10 @@ export function effectiveModel(host: SessionState): string {
   return host.preferredModel ?? process.env.FX0_MODEL ?? DEFAULT_MODEL
 }
 
+export function storedSettings(host: SessionState): { model: string; effort: string; fast: boolean } {
+  return { model: effectiveModel(host), effort: effectiveEffort(host), fast: effectiveFast(host) }
+}
+
 export function effectiveFast(host: SessionState): boolean {
   return host.preferredFast ?? false
 }

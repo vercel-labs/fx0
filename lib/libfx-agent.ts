@@ -8,6 +8,7 @@ import { AuthError } from './accounts.ts'
 import type { SessionData } from './secure-session'
 import type { TrialCredential } from './trial'
 import { TRIAL_MODEL } from './trial-policy'
+import { admittedTeamSettings, resolveTeamSettings, teamCatalog } from './team-model'
 import { bindLibfxSession, chatOfLibfxSession, getActiveTurn } from './journal'
 import { createDraftContext } from './draft-context'
 import { closeDraftCall, storedDraftObserver } from './draft-store'
@@ -15,9 +16,7 @@ import { turnBudget } from './turn-budget'
 import {
   DEFAULT_MODEL,
   MAX_TURN_MODEL_STEPS,
-  effectiveEffort,
-  effectiveFast,
-  effectiveModel,
+  storedSettings,
   log,
   type SessionState,
 } from './session'
@@ -507,6 +506,7 @@ export function durableAgent(runtime: ChatRuntime, instructions: string): FxAgen
   const g = globalThis as unknown as { __fx0LibfxAgent?: FxAgent }
   if (g.__fx0LibfxAgent) return g.__fx0LibfxAgent
   const drafts = createDraftContext()
+  const catalog = teamCatalog()
   g.__fx0LibfxAgent = createFxAgent({
     // Require the N-API addon instead of silently falling back to WASM when the
     // optional @libfx/libfx-* package is missing (darwin/linux x64/arm64 are covered).
@@ -519,11 +519,11 @@ export function durableAgent(runtime: ChatRuntime, instructions: string): FxAgen
     // Placeholder: chatFetch sets each request's credential, and fx0 never uses
     // libfx's environment or OIDC fallback.
     apiKey: 'session-authenticated',
-    fetch: (input, init) => {
+    fetch: catalog.wrap((input, init) => {
       const id = requestHeader(input, init, 'x-session-id')
       return chatFetch(() => chatOfRequest(id), () => drafts.turn(id), 'parent', runtime.watchDraft)(input, init)
-    },
-    onEvent: event => drafts.observe(event),
+    }),
+    onEvent: event => { drafts.observe(event); catalog.observe(event) },
     // Hooks run synchronously before a restored engine starts its next request.
     hooks: { onEvent: event => drafts.observe(event) },
     model: DEFAULT_MODEL,
@@ -533,16 +533,18 @@ export function durableAgent(runtime: ChatRuntime, instructions: string): FxAgen
   return g.__fx0LibfxAgent
 }
 
-function chatModel(host: SessionState, sponsored = false) {
+type Settings = { model: string; effort: string; fast: boolean }
+
+function chatModel(host: SessionState, sponsored = false, settings: Settings = storedSettings(host)) {
   if (sponsored) return { id: TRIAL_MODEL, effort: 'low' as FxEffort, fast: true }
-  return { id: effectiveModel(host), effort: effectiveEffort(host) as FxEffort, fast: effectiveFast(host) }
+  return { id: settings.model, effort: settings.effort as FxEffort, fast: settings.fast }
 }
 
 // The chat's settings for the turns its next prompts start. Omit instructions when
 // unchanged from the agent default so libfx does not duplicate them into every input event.
-export function chatSessionOptions(host: SessionState, instructions: string | undefined, turnId: number, sponsored = false) {
+export function chatSessionOptions(host: SessionState, instructions: string | undefined, turnId: number, sponsored = false, settings?: Settings) {
   return {
-    model: chatModel(host, sponsored),
+    model: chatModel(host, sponsored, settings),
     ...(instructions !== undefined ? { instructions } : {}),
     context: { chatId: host.id, turnId } satisfies TurnContext,
   }
@@ -556,10 +558,11 @@ export async function chatSession(
   instructions: string | undefined,
   turnId: number,
   sponsored = false,
+  settings?: Settings,
 ): Promise<{ session: FxSession; libfxSessionId: string }> {
   const id = libfxSessionId ?? await bindLibfxSession(host.id, await agent.newSessionId())
   rememberLibfxChat(id, host.id)
-  return { session: agent.session(id, chatSessionOptions(host, instructions, turnId, sponsored)), libfxSessionId: id }
+  return { session: agent.session(id, chatSessionOptions(host, instructions, turnId, sponsored, settings)), libfxSessionId: id }
 }
 
 // Preload the native N-API addon during /api/warm so the first turn skips sync dlopen.
@@ -587,13 +590,17 @@ export async function runSubagent(
   const [funding, active] = await Promise.all([readExecutionFunding(chatId, turnId), getActiveTurn(chatId)])
   // The parent turn's settings, even if the chat's were changed since it started.
   const pinned = active?.id === turnId ? active.settings : undefined
+  const credential = funding.ok ? funding.credential : null
+  const model = pinned
+    ? chatModel(host, false, pinned)
+    : credential && 'kind' in credential
+      ? chatModel(host, true)
+      : chatModel(host, false, await admittedTeamSettings(chatId, turnId) ?? await resolveTeamSettings(host.preferredModel, storedSettings(host), credential))
   const engine = await createFxEngine({
     backend: 'native',
     apiKey: 'session-authenticated',
-    fetch: chatFetch(async () => chatId, () => turnId, `subagent:${crypto.randomUUID()}`, runtime.watchDraft),
-    model: pinned
-      ? { id: pinned.model, effort: pinned.effort as FxEffort, fast: pinned.fast }
-      : chatModel(host, funding.ok && 'kind' in funding.credential),
+    fetch: teamCatalog().wrap(chatFetch(async () => chatId, () => turnId, `subagent:${crypto.randomUUID()}`, runtime.watchDraft), model.id),
+    model,
     instructions,
     tools: [
       ...createTools(await runtime.toolHost(chatId, turnId, signal, { hydrate: false }), { allowSubagent: false }).map(tool => ({

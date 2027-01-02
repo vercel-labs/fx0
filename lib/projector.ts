@@ -15,7 +15,8 @@ import {
 } from './journal'
 import { recordGeneration, recordTurn, type TurnRecord } from './history'
 import { readExecutionFunding } from './turn-credential'
-import { effectiveEffort, effectiveFast, effectiveModel, INSTANCE, log, type SessionState } from './session'
+import { INSTANCE, log, storedSettings, type SessionState } from './session'
+import { admittedTeamSettings, resolveTeamSettings } from './team-model'
 import type { StreamItem } from './events'
 import { TRIAL_MODEL } from './trial-policy'
 
@@ -131,23 +132,26 @@ async function readSettings(host: SessionState) {
 function turnSettings(host: SessionState, sponsored: boolean): TurnSettings {
   return sponsored
     ? { model: TRIAL_MODEL, effort: 'low', fast: true }
-    : { model: effectiveModel(host), effort: effectiveEffort(host), fast: effectiveFast(host) }
+    : storedSettings(host)
 }
 
 // A turn's running record, read before its turn_start commits so that the commit
 // can mark it running in the same script (see projectEvents). If these reads
 // fail, nothing commits and the next follower projects the lines again.
 async function readTurnStart(host: SessionState, id: number, input: string | undefined): Promise<TurnStart> {
-  const [funding] = await Promise.all([readExecutionFunding(host.id, id), readSettings(host)])
+  const [funding, , admitted] = await Promise.all([readExecutionFunding(host.id, id), readSettings(host), admittedTeamSettings(host.id, id)])
   const credential = funding.ok ? funding.credential : null
   const sponsored = !!credential && 'kind' in credential
+  const settings = credential && !('kind' in credential)
+    ? admitted ?? await resolveTeamSettings(host.preferredModel, turnSettings(host, false), credential)
+    : turnSettings(host, sponsored)
   return {
     id,
     startedAt: Date.now(),
     billingTeamId: credential?.teamId ?? null,
     ...(sponsored ? { sponsored: true as const } : {}),
     prompt: promptText(input),
-    settings: turnSettings(host, sponsored),
+    settings,
   }
 }
 

@@ -16,6 +16,7 @@ import { focusPrompt, registerPrompt } from '../lib/prompt-focus'
 import { Textarea } from './ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 import { TRIAL_MODEL } from '../lib/trial-policy'
+import { teamModelChoice, type TeamModel, type TeamModelBoot } from '../lib/models-config'
 import { Skeleton } from './ui/skeleton'
 
 // The model the page opens with, read on the server: the chat's stored settings,
@@ -173,12 +174,13 @@ function FreePromptHelp({ help, onSignIn }: { help: string; onSignIn?: () => voi
 // The page's model as the server read it, so the streamed HTML names it before
 // hydration. It applies to the session the page opened; another one waits for its
 // own settings. A "-fast" id shows as its base model, as the picker lists it.
-function PreferredModelLabel({ preference, sessionId, booting, defaultModel }: {
-  preference: Promise<PagePreference>; sessionId: string; booting: boolean; defaultModel: string
+function PreferredModelLabel({ preference, sessionId, booting, defaultModel, teamModelBoot }: {
+  preference: Promise<PagePreference>; sessionId: string; booting: boolean; defaultModel: string; teamModelBoot?: TeamModelBoot
 }) {
   const page = use(preference)
   if (!booting && page.sessionId !== sessionId) return <Skeleton className="h-3.5 w-28 max-w-full" />
-  const picked = page.model || defaultModel
+  const team = teamModelBoot && (!page.model || page.model === teamModelBoot.id) ? use(teamModelBoot.resolved) : null
+  const picked = teamModelChoice(page.model, defaultModel, team)
   return <span className="truncate">{(picked.endsWith('-fast') ? picked.slice(0, -'-fast'.length) : picked).split('/').at(-1)}</span>
 }
 
@@ -192,6 +194,8 @@ export default memo(function Composer({
   sessionReady = true,
   knownGeneration,
   preference,
+  teamModelBoot,
+  teamModel = null,
   trial = false,
   freePrompts,
   account,
@@ -212,6 +216,9 @@ export default memo(function Composer({
   // The chat's settings as the sidebar listed them: adopted at once on a switch.
   knownGeneration?: { model: string; effort: string; fast: boolean }
   preference?: Promise<PagePreference>
+  // The model the viewer's team starts on when Gateway grants it; null while unknown.
+  teamModelBoot?: TeamModelBoot
+  teamModel?: TeamModel | null
   trial?: boolean
   freePrompts?: number | null
   account?: Promise<TrialAccount>
@@ -225,12 +232,23 @@ export default memo(function Composer({
   const [value, setValue] = useState('')
   const [images, setImages] = useState<AttachedImage[]>([])
   const [attachmentError, setAttachmentError] = useState('')
-  const [models, setModels] = useState<string[]>([])
-  const [efforts, setEfforts] = useState<Record<string, string[]>>({})
-  const [fastModels, setFastModels] = useState<string[]>([])
-  const [featuredModels, setFeaturedModels] = useState<string[]>([])
-  const [defaultModel, setDefaultModel] = useState(initialGeneration.defaultModel)
-  const [model, setModel] = useState(initialGeneration.model)
+  const [catalogModels, setModels] = useState<string[]>([])
+  const [catalogEfforts, setEfforts] = useState<Record<string, string[]>>({})
+  const [catalogFast, setFastModels] = useState<string[]>([])
+  const [catalogFeatured, setFeaturedModels] = useState<string[]>([])
+  const [appDefault, setDefaultModel] = useState(initialGeneration.defaultModel)
+  const [chosenModel, setModel] = useState(initialGeneration.model)
+  const granted = teamModel?.available ? teamModel : null
+  const models = useMemo(() => granted ? [...new Set([granted.id, ...catalogModels])]
+    : teamModel ? catalogModels.filter((candidate) => candidate !== teamModel.id) : catalogModels, [granted, teamModel, catalogModels])
+  const efforts = useMemo(() => granted ? { ...catalogEfforts, [granted.id]: granted.efforts } : catalogEfforts, [granted, catalogEfforts])
+  const fastModels = useMemo(() => granted?.fast ? [...new Set([...catalogFast, granted.id])] : catalogFast, [granted, catalogFast])
+  const featuredModels = useMemo(() => granted ? [granted.id, ...catalogFeatured] : catalogFeatured, [granted, catalogFeatured])
+  const defaultModel = granted?.id ?? appDefault
+  // A pick this team cannot run shows, and is sent, as the default.
+  const unavailable = !!teamModel && !teamModel.available && chosenModel === teamModel.id
+  const model = unavailable ? '' : chosenModel
+  const awaitingTeam = !!teamModelBoot && !teamModel && !trial && (!chosenModel || chosenModel === teamModelBoot.id)
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [modelQuery, setModelQuery] = useState('')
   const [effort, setEffort] = useState(initialGeneration.effort)
@@ -323,9 +341,9 @@ export default memo(function Composer({
       if (draft.designMd) setDesignMd((current) => current ?? draft.designMd ?? null)
     },
     clearDraft: () => { setValue(''); setImages([]); setAttachmentError('') },
-    getGeneration: () => ({ model: trial ? TRIAL_MODEL : model, effort: trial ? 'low' : effort, fast: trial || fast, defaultModel }),
+    getGeneration: () => ({ model: trial ? TRIAL_MODEL : model, effort: trial ? 'low' : unavailable ? '' : effort, fast: trial || (!unavailable && fast), defaultModel }),
     getDesignMd: () => designMd,
-  }), [value, images, model, effort, fast, defaultModel, designMd, trial])
+  }), [value, images, model, effort, fast, defaultModel, designMd, trial, unavailable])
 
   // A DESIGN.md belongs to the draft it was picked on: it goes with that chat's
   // first prompt and never carries into another chat.
@@ -731,7 +749,7 @@ export default memo(function Composer({
   // The static shell cannot know browser preferences or a chat's stored model.
   // Reserve its space until that session's selection is known, never paint a
   // different model while cookies or shared chat settings are being restored.
-  const modelReady = sessionReady && generationSession === sessionId
+  const modelReady = sessionReady && generationSession === sessionId && !awaitingTeam
   const trialRegion = (render: (trial: boolean, remaining: number | null | undefined) => ReactNode) => account
     ? <Suspense fallback={render(trial, freePrompts)}>
         <TrialRegion account={account} live={accountReady ? { user: trial ? { guest: true } : null, freePrompts } : undefined}>{render}</TrialRegion>
@@ -1018,7 +1036,7 @@ export default memo(function Composer({
                 >
                   {modelReady ? <span className="truncate">{modelLabel}</span>
                     : preference
-                      ? <Suspense fallback={<Skeleton className="h-3.5 w-28 max-w-full" />}><PreferredModelLabel preference={preference} sessionId={sessionId} booting={!sessionReady} defaultModel={defaultModel} /></Suspense>
+                      ? <Suspense fallback={<Skeleton className="h-3.5 w-28 max-w-full" />}><PreferredModelLabel preference={preference} sessionId={sessionId} booting={!sessionReady} defaultModel={appDefault} teamModelBoot={teamModelBoot} /></Suspense>
                       : <Skeleton className="h-3.5 w-28 max-w-full" />}
                   <svg
                     viewBox="0 0 16 16"

@@ -2,6 +2,9 @@ import { after, connection } from 'next/server.js'
 import ChatApp, { type AccountBoot, type ChatBoot } from '../components/chat-app'
 import type { PagePreference } from '../components/composer'
 import { DEFAULT_MODEL } from '../lib/session'
+import { teamDefaultModel, type TeamModel } from '../lib/models-config'
+import { teamModelFor } from '../lib/team-model'
+import type { SessionData } from '../lib/secure-session'
 import { readSession, readTranscript } from '../lib/journal'
 import { AuthError, assertSessionOwner, claimGuestSessions, validSessionId } from '../lib/accounts'
 import { publicUser, requireUserSession } from '../lib/auth'
@@ -11,7 +14,7 @@ import { DEFAULT_VIEW } from '../components/chat-state'
 import { cookies, headers } from 'next/headers'
 import { getGuestSession, guestUser, remainingFreePrompts, trialEnabled } from '../lib/trial'
 
-async function loadAccount(): Promise<AccountBoot> {
+async function loadAccount(onSession?: (session: SessionData) => void): Promise<AccountBoot> {
   await connection()
   const [guest, sessionResult] = await Promise.all([
     getGuestSession(),
@@ -22,6 +25,7 @@ async function loadAccount(): Promise<AccountBoot> {
   ])
   if (sessionResult.ok) {
     const { session } = sessionResult
+    onSession?.(session)
     if (guest) {
       forgetGuestOwner(guest.userId)
       await claimGuestSessions(guest.userId, session.userId)
@@ -84,9 +88,13 @@ async function loadPreference(resolved: Promise<ResolvedChat>, searchParams: Pag
 
 // Consumers stream independently; only the chat awaits its ownership and journal.
 export default function Page({ searchParams }: PageProps<'/'>) {
-  const account = loadAccount()
+  // Streams on its own, so a cold catalog lookup never holds up the account or chat.
+  let teamModel: Promise<TeamModel | null> = Promise.resolve(null)
+  const account = loadAccount((session) => { teamModel = teamModelFor(session) })
   const sidebar = account.then(({ user }) => user && user.id !== 'guest:new' ? listOwnedSessions(user.id) : { sessions: [], nextCursor: null })
   const resolved = resolveRequestedChat(account, searchParams)
   const boot = loadChat(resolved)
-  return <ChatApp account={account} sidebar={sidebar} boot={boot} preference={loadPreference(resolved, searchParams)} defaultModel={process.env.FX0_MODEL ?? DEFAULT_MODEL} />
+  const teamModelId = teamDefaultModel()
+  return <ChatApp account={account} sidebar={sidebar} boot={boot} preference={loadPreference(resolved, searchParams)} defaultModel={process.env.FX0_MODEL ?? DEFAULT_MODEL}
+    teamModelBoot={teamModelId ? { id: teamModelId, resolved: account.then(() => teamModel, () => null) } : undefined} />
 }

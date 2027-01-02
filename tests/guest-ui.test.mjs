@@ -1658,3 +1658,38 @@ test('splitMarkdownBlocks stays linear on pathological input and falls back on f
   }
   assert.ok(performance.now() - start < 500)
 })
+
+test('a team with the preferred model defaults to it and lists it; a team without it falls back', async (t) => {
+  const ui = browser(t)
+  const composer = renderHooks(Composer)
+  const ref = { current: null }
+  const teamModelBoot = { id: 'team-model', resolved: new Promise(() => {}) }
+  const props = { ref, sessionId: 'draft', persistSettings: true, busy: false, stopping: false, teamModelBoot, teamModel: null,
+    initialGeneration: { model: '', defaultModel: 'default-model', effort: '', fast: false }, onSend() {}, onStop() {}, onNewSession() {} }
+  composer.render(props)
+  composer.flush()
+  ui.cleanups.push(() => composer.cleanup())
+  await tick()
+  const label = (tree, name) => find(tree, (node) => node.props?.['aria-label'] === `Model: ${name}`)
+  const rows = (tree) => { const found = []; find(tree, (node) => { if (node.props?.role === 'option') found.push(node.props.children?.[0]?.props?.children); return false }); return found }
+  assert.ok(label(composer.render(props), 'loading'), 'no default is painted before the team is known')
+
+  props.teamModel = { id: 'team-model', available: true, efforts: ['low', 'max'], fast: false }
+  let tree = composer.render(props)
+  assert.ok(label(tree, 'team-model'))
+  assert.equal(rows(tree)[0], 'team-model')
+  assert.ok(find(tree, (node) => node.props?.['aria-label'] === 'reasoning effort: default'))
+  assert.deepEqual(ref.current.getGeneration(), { model: '', defaultModel: 'team-model', effort: '', fast: false }, 'the server resolves the default')
+
+  find(tree, (node) => node.props?.role === 'option' && node.props.children?.[0]?.props?.children === 'z-model').props.onClick({ detail: 0 })
+  tree = composer.render(props)
+  assert.ok(label(tree, 'z-model'), 'an explicit pick wins')
+  assert.equal(rows(tree)[1], 'team-model')
+  find(tree, (node) => node.props?.role === 'option' && node.props.children?.[0]?.props?.children === 'team-model').props.onClick({ detail: 0 })
+
+  props.teamModel = { id: 'team-model', available: false, efforts: [], fast: false }
+  tree = composer.render(props)
+  assert.ok(label(tree, 'default-model'))
+  assert.equal(rows(tree).includes('team-model'), false)
+  assert.equal(ref.current.getGeneration().model, '')
+})

@@ -234,3 +234,17 @@ test('account and sidebar HTML stream without waiting for the transcript', async
   await ended
   assert.match(chunks.join(''), /Saved answer/)
 })
+
+test('the server-rendered draft names the team model when the team has it', () => {
+  const render = (available) => renderToStaticMarkup(createElement(TooltipProvider, null, createElement(ChatApp, {
+    account: resolved({ user: { id: 'user-1', name: 'User', email: null, picture: null }, team: 'a' }),
+    sidebar: resolved({ sessions: [], nextCursor: null }),
+    boot: resolved({ sessionId: 'draft', snapshot: { transcript: compactTranscript([], { artifactRevision: 0 }), summary: null }, now: 1, missing: false }),
+    preference: resolved({ sessionId: 'draft', model: '', effort: '', fast: false }),
+    defaultModel: 'anthropic/claude-opus-5.5-fast',
+    teamModelBoot: { id: 'spacexai/grok-5', resolved: resolved({ id: 'spacexai/grok-5', available, efforts: ['low'], fast: false }) },
+  })))
+  assert.match(render(true), />grok-5</)
+  assert.doesNotMatch(render(true), />claude-opus-5\.5</)
+  assert.match(render(false), />claude-opus-5\.5</)
+})

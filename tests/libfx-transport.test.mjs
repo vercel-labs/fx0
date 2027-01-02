@@ -210,3 +210,37 @@ test('installed libfx admits first and follow-up image prompts through a durable
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('installed libfx runs a team-only model once its entry joins the catalog', { timeout: 10_000 }, async (t) => {
+  const { registerHooks } = await import('node:module')
+  const store = `data:text/javascript,${encodeURIComponent('export const readTeamModelCache = async () => null; export const writeTeamModelCache = async () => {}')}`
+  registerHooks({ resolve: (specifier, context, next) => specifier === './team-model-store.ts' ? { url: store, shortCircuit: true } : next(specifier, context) })
+  const { enableTeamModel, TEAM_MODEL } = await import('./helpers/team-model.mjs')
+  const gateway = await enableTeamModel(t)
+  t.mock.method(globalThis, 'fetch', async (input, init) => gateway.catalog(input, init))
+  const { resolveTeamSettings, teamCatalog } = await import('../lib/team-model.ts')
+  const settings = await resolveTeamSettings(null, { model: 'anthropic/claude-opus-5.5-fast', effort: 'low', fast: false },
+    { userId: 'u', teamId: 'team_a', accessToken: 'synthetic' })
+  const dir = await mkdtemp(join(tmpdir(), 'fx0-team-model-'))
+  const used = []
+  const catalog = teamCatalog()
+  const agent = createFxAgent({ durability: local({ dir }), apiKey: 'synthetic', model: 'anthropic/claude-opus-5.5-fast', instructions: 'Reply briefly.', tools: [],
+    onEvent: (event) => catalog.observe(event),
+    fetch: catalog.wrap(async (url, init = {}) => {
+      if ((init.method ?? 'GET') === 'GET') return gateway.catalog(url, init)
+      used.push(new Headers(init.headers).get('ai-language-model-id'))
+      return new Response(['data: {"type":"text-delta","id":"a","delta":"Done."}',
+        'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}', 'data: [DONE]', ''].join('\n\n'),
+      { headers: { 'content-type': 'text/event-stream' } })
+    }) })
+  try {
+    const turn = agent.session(await agent.newSessionId(), { model: { id: settings.model, effort: settings.effort, fast: settings.fast } })
+      .prompt('Hello', { messageId: 'm1', signal: AbortSignal.timeout(8_000) })
+    for await (const _event of turn) {}
+    assert.equal((await turn.result).stopReason, 'end_turn')
+    assert.deepEqual(used, [TEAM_MODEL])
+  } finally {
+    await agent.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

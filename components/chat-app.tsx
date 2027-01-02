@@ -83,6 +83,7 @@ import { compactTranscript, transcriptState, type SessionSnapshot } from '../lib
 import type { SessionInfo, SessionPage, SessionView, StreamItem } from '../lib/events'
 import { urlChat } from '../lib/session-id'
 import { TRIAL_MODEL } from '../lib/trial-policy'
+import type { TeamModel, TeamModelBoot } from '../lib/models-config'
 
 const DRAFT_RESERVATION_WAIT_MS = 500
 const STREAM_BACKOFF_BASE_MS = 1_000
@@ -235,6 +236,7 @@ interface ChatAppProps {
   boot: Promise<ChatBoot>
   preference?: Promise<PagePreference>
   defaultModel: string
+  teamModelBoot?: TeamModelBoot
 }
 
 function BootLoader<T>({ boot, onBoot }: { boot: Promise<T>; onBoot: (data: T) => void }) {
@@ -308,12 +310,13 @@ function ActivityLine({ label, startedAt }: { label: string; startedAt: number |
   )
 }
 
-export default function ChatApp({ account, sidebar, boot, preference, defaultModel }: ChatAppProps) {
+export default function ChatApp({ account, sidebar, boot, preference, defaultModel, teamModelBoot }: ChatAppProps) {
   const [initialState] = useState(() => replayEvents([], DEFAULT_VIEW))
   const [initialGeneration] = useState<GenerationOptions>(() => ({ model: '', effort: '', fast: false, defaultModel }))
   // undefined until the request's data arrives; null has no chat identity.
   const [user, setUser] = useState<AccountUser | null | undefined>(undefined)
   const [team, setTeam] = useState<string | null>(null)
+  const [resolvedTeamModel, setResolvedTeamModel] = useState<TeamModel | null>(null)
   const [freePrompts, setFreePrompts] = useState<number | null>(null)
   const [sessionId, setSessionId] = useState('draft')
   const [sessions, setSessions] = useState<SessionInfo[]>([])
@@ -659,6 +662,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setSessions([])
     setUser(null)
     setTeam(null)
+    setResolvedTeamModel(null)
     setFreePrompts(null)
     setChatReady(true)
     setSidebarReady(true)
@@ -1467,6 +1471,10 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     setTeam(data.team)
     setUser(data.user)
     setFreePrompts(data.freePrompts ?? null)
+  }, [])
+
+  const adoptTeamModel = useCallback((data: TeamModel | null) => {
+    if (!signedOut.current) setResolvedTeamModel(data)
   }, [])
 
   const adoptSidebar = useCallback((data: SessionPage) => {
@@ -2330,6 +2338,7 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
       <Suspense fallback={null}><BootLoader boot={account} onBoot={adoptAccount} /></Suspense>
       <Suspense fallback={null}><BootLoader boot={sidebar} onBoot={adoptSidebar} /></Suspense>
+      {teamModelBoot && <Suspense fallback={null}><BootLoader boot={teamModelBoot.resolved} onBoot={adoptTeamModel} /></Suspense>}
       <Suspense fallback={null}>
         <BootLoader boot={boot} onBoot={adoptBoot} />
       </Suspense>
@@ -2608,6 +2617,8 @@ export default function ChatApp({ account, sidebar, boot, preference, defaultMod
               sessionReady={chatReady}
               knownGeneration={currentSession?.generation}
               preference={preference}
+              teamModelBoot={user === undefined || (user && !user.guest) ? teamModelBoot : undefined}
+              teamModel={resolvedTeamModel}
               onSend={handleSend}
               onStop={handleStop}
               onNewSession={handleNewDesign}

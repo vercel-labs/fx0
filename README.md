@@ -12,7 +12,7 @@ Try it at [fx0.vercel.dev](https://fx0.vercel.dev), or clone it and make it your
 - Optionally offer visitors without an account five free Opus 5.5 Fast prompts per network, without sign-in or a card. [BotID](https://vercel.com/docs/botid) protects the trial; a server-only Gateway key funds its admitted prompts.
 - A chat survives the function dying mid-reply: the turn continues where it stopped. See [Durability](#durability).
 - Every turn keeps its version of the design. You can reopen any of them and copy or download the HTML.
-- Pick each chat's model, with its reasoning effort and fast mode. New chats start on fast Claude Opus 5.5, or on `FX0_MODEL` when it's set.
+- Pick each chat's model, with its reasoning effort and fast mode. New chats start on Grok 5 when the billing team has access to it in AI Gateway, and on fast Claude Opus 5.5 otherwise. `FX0_MODEL` sets one default for everyone instead.
 - The agent can search the web and fetch pages for reference.
 - Use Google Fonts for English and Spanish designs. fx0 downloads and embeds Latin WOFF2 faces on the server, so previews and exported HTML need no font connections. Include a fallback font; failed or over-budget fonts use it.
 - Ask the agent to inspect its result: `screenshot_design` returns images of the published preview to the model, either the visible viewport or the full page in tiles. An optional `width` captures at that viewport width (320-1920 CSS px), so a design can be compared with a reference at the reference's own width rather than the preview's.
@@ -161,7 +161,7 @@ You'll need Node.js 24 and three services:
 2. A Neon Postgres database. Use a separate branch for local work.
 3. An Upstash Redis database.
 
-Copy `.env.example` to `.env.local` and fill it in. `SESSION_SECRET` has to be a random string of at least 32 characters. If your local app shares Redis with a deployment, set `FX0_REDIS_PREFIX` (for example `fx0:local`) to keep the chats apart. `FX0_MODEL` changes the model new chats start on.
+Copy `.env.example` to `.env.local` and fill it in. `SESSION_SECRET` has to be a random string of at least 32 characters. If your local app shares Redis with a deployment, set `FX0_REDIS_PREFIX` (for example `fx0:local`) to keep the chats apart. `FX0_MODEL` changes the model new chats start on. `FX0_TEAM_MODEL` replaces Grok 5 as the default for teams that have that model, and an empty value turns it off.
 
 ```sh
 npm ci
